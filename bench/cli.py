@@ -359,8 +359,9 @@ def ui(port: int = typer.Option(8501, help="Port on 127.0.0.1")) -> None:
         import streamlit  # noqa: F401
     except ImportError:
         raise BenchError("the UI needs Streamlit: run `uv run --extra ui bench ui`") from None
+    typer.echo(f"bench ui: open http://127.0.0.1:{port} (Ctrl-C stops it)")
     subprocess.run([sys.executable, "-m", "streamlit", "run", str(config.ROOT / "bench" / "ui.py"), "--server.address", "127.0.0.1",
-                    "--server.port", str(port), "--browser.gatherUsageStats", "false"], check=False)
+                    "--server.port", str(port), "--server.headless", "true", "--browser.gatherUsageStats", "false"], check=False)
 
 
 

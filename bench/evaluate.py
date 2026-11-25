@@ -320,7 +320,8 @@ def run_evaluate() -> None:
          "judging), since a fact stated twice is found either way."), "",
         *_table(strict_lenient(answerable)), "",
         "## Dev and held-out", "",
-        f"One question in {HELD_OUT} is held out, fixed by its content id. Tune a search system on dev; report held-out.", "",
+        (f"One section in {HELD_OUT} is held out with every question that touches it, so no dev question shares a passage "
+         "with a held-out one. Tune a search system on dev; report held-out."), "",
         *_table(with_intervals(summary(answerable, "split"))), "",
         "## Baselines", "",
         "The same questions searched three ways over the same chunks: the embedding search above, keyword search "
