@@ -1,0 +1,275 @@
+# Setup and usage
+
+How to install eval-bench, run the pipeline and read its results. For what the project is and how it works, see the [README](README.md).
+
+## Contents
+
+1. [Requirements](#1-requirements)
+2. [Install](#2-install)
+3. [Configure](#3-configure)
+4. [Add PDFs](#4-add-pdfs)
+5. [Run the pipeline](#5-run-the-pipeline)
+6. [Check and read the results](#6-check-and-read-the-results)
+7. [Web UI](#7-web-ui)
+8. [Workspaces](#8-workspaces)
+9. [Choose the model](#9-choose-the-model)
+10. [Templates, groups and question types](#10-templates-groups-and-question-types)
+11. [Score another search system](#11-score-another-search-system)
+12. [Compare runs](#12-compare-runs)
+13. [Re-runs, caching and fingerprints](#13-re-runs-caching-and-fingerprints)
+14. [Tests](#14-tests)
+15. [Troubleshooting](#15-troubleshooting)
+
+## 1. Requirements
+
+| Tool | Used for |
+|---|---|
+| [uv](https://docs.astral.sh/uv/) | Python 3.11–3.13 and the dependencies (`.python-version` picks 3.12) |
+| [Docker](https://docs.docker.com/get-docker/) | the local Qdrant test bed |
+| [Ollama](https://ollama.com) | the embedding model `bge-m3` (about 1.2 GB), and the local fallback LLM `gemma4:12b` (about 8 GB) |
+
+To use the primary model, the self-hosted Gemma 4 31B, you also need its URL and key from the team. Without them, everything runs on the local 12B.
+
+## 2. Install
+
+```bash
+git clone <this repository> eval-bench && cd eval-bench
+
+uv sync --locked                 # the dependencies, exactly as in uv.lock
+ollama pull bge-m3               # embeddings for the test bed
+ollama pull gemma4:12b           # the local LLM (skip it if you'll only use the 31B)
+docker compose up -d             # Qdrant on 127.0.0.1:6333, its data in data/qdrant
+```
+
+**Ollama's context length must be at least 32K.** Set it in the Ollama app's settings, or start the server with `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`. The code can't set it per request.
+
+Check that the services are up:
+
+```bash
+curl -s http://127.0.0.1:6333/healthz       # healthz check passed
+ollama list                                 # shows bge-m3 (and gemma4:12b)
+```
+
+## 3. Configure
+
+```bash
+cp .env.example .env
+```
+
+`.env` is git-ignored: keys stay in it and are never committed. Every setting:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LLM_PROVIDER` | `ollama` | `ollama` (the local 12B) or `gemma` (the self-hosted 31B) |
+| `OLLAMA_URL` | `http://localhost:11434/v1` | Ollama's OpenAI-compatible API |
+| `OLLAMA_MODEL` | `gemma4:12b` | the local LLM |
+| `GEMMA_URL` | *(blank)* | the 31B endpoint, an OpenAI-compatible URL ending in `/v1` (from the team) |
+| `GEMMA_API_KEY` | *(blank)* | its key (from the team) |
+| `GEMMA_MODEL` | `gemma-4-31b-it` | the remote model's name |
+| `EMBED_MODEL` | `bge-m3` | the test bed's embedding model, served by Ollama |
+| `QDRANT_URL` | `http://127.0.0.1:6333` | the local Qdrant |
+| `LLM_REASONING` | `none` | the `reasoning_effort` sent to the model; leave it empty to send none |
+| `LLM_CONCURRENCY` | per model, see [§9](#9-choose-the-model) | LLM calls at once |
+| `ORCHESTRATOR_TEXT_CHARS` | per model, see [§9](#9-choose-the-model) | how much PDF text the template orchestrator may read |
+
+## 4. Add PDFs
+
+Copy the PDFs into `pdfs/`. The folder is git-ignored, so PDFs are never committed.
+
+The pipeline reads each PDF's text layer and doesn't run OCR: a page without usable text is marked (image only, garbled, broken font or blank) and left out. A PDF with a printed table of contents is cut into one section per chapter; one without becomes a single section.
+
+## 5. Run the pipeline
+
+Run everything:
+
+```bash
+uv run bench run                 # segment → facts → questions → templates run → index → evaluate → export
+```
+
+Each stage's output is checked before the next one starts. `--no-templates` skips the template questions.
+
+Or run one stage at a time:
+
+| Command | Needs | Writes to `data/` |
+|---|---|---|
+| `uv run bench segment` | the LLM | `pages.jsonl`, `ingest.jsonl`, `segments.jsonl` |
+| `uv run bench facts` | the LLM | `facts.jsonl` |
+| `uv run bench questions` | the LLM | `questions.jsonl` |
+| `uv run bench templates run` | the LLM | `templates.jsonl` |
+| `uv run bench index` | Ollama and Qdrant | `chunks.jsonl` and the Qdrant collection `bench_docs` |
+| `uv run bench evaluate` | Ollama and Qdrant | `results.jsonl`, `report.md`, `runs/<run>/` |
+
+Useful options:
+
+| Option | Applies to | Effect |
+|---|---|---|
+| `--doc <text>` | facts, questions, templates run | only PDFs whose file name contains the text |
+| `--force` | facts, questions, templates run | redo rows that are already current |
+| `--max-facts N` | facts | facts per section (default: one per 3,000 characters, 3–15) |
+| `--refresh` | segment | read every PDF again (new and removed PDFs are picked up anyway) |
+| `bench -v <command>` | any | also print each agent's prompt and answer |
+| `bench --no-cache <command>` | any | ask the model again instead of using cached answers |
+
+**Stopping and resuming.** `facts` saves after every section, `questions` after every group of PDFs, and `templates run` after every PDF, so Ctrl-C never loses finished work or corrupts a file. A section that fails (say, the endpoint is down) is left for later; after 3 failures in a row the stage stops. Run the same command again to resume.
+
+Only one writing command runs at a time per data folder.
+
+## 6. Check and read the results
+
+```bash
+uv run bench check               # every stage's saved output, without the LLM (or one stage: bench check facts)
+uv run bench export              # everything in one workbook: data/bench.xlsx
+uv run bench testset             # the test set to hand over: data/testset.json and data/testset.csv
+```
+
+Start with `data/report.md`. Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
+
+**What's in `data/`** (git-ignored):
+
+| File | What it holds |
+|---|---|
+| `report.md`, `results.jsonl` | the scored report, and each question's top 100 chunks with its scores and split |
+| `testset.json`, `testset.csv` | every current question with its answer, evidence (PDF, pages, verbatim quote, position), split and stable id |
+| `bench.xlsx` | every stage's output, the scores and the agent calls, as readable sheets |
+| `pages.jsonl`, `ingest.jsonl` | each page's clean text and status; per PDF, how its table of contents was used |
+| `segments.jsonl` | the sections, with their text, page map and headings |
+| `facts.jsonl` | per section: verified facts, and rejected ones with their reasons |
+| `questions.jsonl` | per group of PDFs: the plan, verified questions with their evidence, and rejected ones |
+| `templates.jsonl` | per PDF: the template plan, facts and questions, and rejected ones |
+| `chunks.jsonl` | the test bed's chunks |
+| `runs/<run>/` | each `bench evaluate`: what it scored, its report, `manifest.json` (code, models, PDFs) and `stats.json` (rejections by rule, AI flags, scores) |
+| `topics.json`, `coverage.md` | your template switches and overrides and your groups of PDFs; the template coverage report |
+| `compare.md`, `score-<file>.md` | the latest `bench compare`, and each `bench score` |
+| `trace.jsonl`, `cache/` | every agent call (prompt, output, tokens, time), and every LLM answer |
+| `qdrant/`, `ui/` | Qdrant's storage; the UI's command logs and uploads |
+
+To look at the local services directly, import `postman/eval-bench.postman_collection.json` into Postman. It browses the test bed's chunks, filters them by PDF or section, runs a semantic search and lists the Ollama models.
+
+## 7. Web UI
+
+```bash
+uv run --extra ui bench ui       # then open http://127.0.0.1:8501 (--port to change it)
+```
+
+Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync --locked` removes it again, so keep `--extra ui` in the command.
+
+| Tab | What it shows or does |
+|---|---|
+| Overview | counts, every check and the scored report |
+| Pipeline | runs any stage, or all of them, plus export, test set and coverage, with live logs and downloads |
+| PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
+| Explore | a section's text with its facts, questions and rejections; the evidence highlighted |
+| Results | each question's rank, and what the search returned instead |
+| Search | live embedding and BM25 search over the test bed |
+| Configure | templates and intents on or off, a section's templates, and groups of PDFs |
+| Agent calls | the latest calls, each with its prompt and output |
+| Compare | two runs side by side, and scoring another system's results file |
+
+The sidebar picks the workspace and the model, shows whether the 31B endpoint is up and what is running, and has a Stop button that works like Ctrl-C. The UI only reads `data/`: every change runs as the matching `bench` command, under the same lock as the command line.
+
+## 8. Workspaces
+
+A workspace keeps a separate set of PDFs, with its own results, away from the main ones:
+
+```bash
+mkdir -p workspaces/trial/pdfs                  # then copy its PDFs there
+BENCH_WORKSPACE=trial uv run bench run
+```
+
+It uses `workspaces/<name>/pdfs`, `workspaces/<name>/data` and its own Qdrant collection `bench_docs_<name>`; `question_types.toml`, `vocab.toml` and `templates/` are shared. `BENCH_WORKSPACE` must be set in the shell or before the command, not in `.env`. In the UI, create or pick a workspace in the sidebar.
+
+Try new PDFs in a workspace first. Adding a PDF to the main set changes which words the library never mentions, so every group's general questions are planned again.
+
+## 9. Choose the model
+
+The self-hosted **Gemma 4 31B** is the primary model; the local **12B** on Ollama is the fallback for when the remote endpoint is down (it's off in the evening, after about 9 pm IST).
+
+```bash
+LLM_PROVIDER=gemma uv run bench questions       # one command on the 31B
+```
+
+Or set `LLM_PROVIDER=gemma` in `.env`. Each model brings its own defaults, which `.env` can override:
+
+| Setting | gemma (31B) | ollama (12B) |
+|---|---|---|
+| `LLM_CONCURRENCY`: LLM calls at once | 8 | 1 |
+| `ORCHESTRATOR_TEXT_CHARS`: PDF text the template orchestrator may read beside its map of the PDF | 300,000 | 0 (the map only) |
+
+The model is recorded on every row but isn't part of its fingerprint, so switching models doesn't redo finished rows. To regenerate with another model, add `--force`.
+
+## 10. Templates, groups and question types
+
+```bash
+uv run bench templates list                                  # each template, its intents, and the sections it applies to
+uv run bench templates assign <section or pdf> animal_care   # override the orchestrator: names, 'none' or 'auto'
+uv run bench templates off animal_care symptoms              # switch a template, or one intent, on or off
+uv run bench templates coverage                              # data/coverage.md: which intents each section states and covers
+uv run bench group dairy Dairy-Farming,Handbook              # PDFs whose facts multi-hop questions may pair ('none' removes it)
+uv run bench check templates                                 # the template files and data/topics.json are valid
+```
+
+These choices are saved in `data/topics.json`. A PDF in no group is paired only with itself.
+
+**To add a kind of document,** add a TOML file to `templates/` with the same fields as the others; `bench check templates` reports any mistake. **To add or change a question type,** edit `question_types.toml`; no code is needed. **Absent terms** for unanswerable questions come from the word lists in `vocab.toml`. Each change redoes only the rows it affects (see [§13](#13-re-runs-caching-and-fingerprints)).
+
+## 11. Score another search system
+
+Any search system can be scored from the passage text it returns, without access to its index:
+
+1. Write the test set: `uv run bench testset` → `data/testset.json`.
+2. Search with every question in its `items`, and write one line per question to a JSONL file, the passages best first:
+   ```python
+   import json
+
+   testset = json.load(open("data/testset.json"))
+   with open("results.jsonl", "w") as out:
+       for q in testset["items"]:
+           passages = my_search(q["question"], k=10)   # your system: a list of passage texts, best first
+           out.write(json.dumps({"uid": q["uid"], "passages": passages}) + "\n")
+   ```
+3. Score it: `uv run bench score results.jsonl` → `data/score-results.md`.
+
+A passage counts when it holds the question's evidence quote (or a run of 10 of its words) and one of the answer's spans, compared word for word whatever the case, punctuation or table layout. Every answerable question is scored, and one with no line counts as a miss. General and template questions are reported apart.
+
+Each question has a `split`: tune the system on `dev`, and report `held-out`.
+
+## 12. Compare runs
+
+Every `bench evaluate` keeps its run in `data/runs/`.
+
+```bash
+uv run bench compare list                    # the kept runs
+uv run bench compare <run> [<run>|current]   # two runs → data/compare.md
+```
+
+Questions are matched by content id, and only those both runs scored are compared. The report gives each hit rate per type with McNemar's p, and lists the questions one run found and the other missed.
+
+## 13. Re-runs, caching and fingerprints
+
+- **Cache.** Every LLM answer is cached in `data/cache/`, keyed by model, settings, instructions, schema and prompt, so a re-run asks only what it hasn't asked before. `bench --no-cache <command>` asks again.
+- **Fingerprints.** Every saved row carries a fingerprint of what made it: prompts, output schemas, question types, settings and the text or facts it came from. A run skips rows whose fingerprint is current and redoes the rest, plus rows whose kept items no longer pass the audit. Editing a prompt or `question_types.toml` redoes exactly what it affects.
+- **Safe stops.** Files are written atomically, so stopping a stage never corrupts one.
+- **Consistency.** `bench evaluate` first checks the questions, the template questions and the test bed, and stops if a question's evidence no longer matches the indexed text.
+
+## 14. Tests
+
+```bash
+uv run pytest                                  # offline: no LLM, Ollama or Qdrant needed
+uvx ruff check --select F,E9 bench tests       # lint: undefined names, unused imports, syntax errors
+uv run bench check                             # the saved data is complete and in step
+```
+
+CI runs the lint and the tests on every push and pull request (`.github/workflows/ci.yml`).
+
+## 15. Troubleshooting
+
+| Message or symptom | What to do |
+|---|---|
+| `another bench command is writing data/` | Another run (from the terminal or the UI) holds the lock. Wait for it, or stop it. |
+| `N sections failed in a row (is the LLM endpoint up?)` | The LLM endpoint is probably down; the remote 31B is off after about 9 pm IST. Re-run later and it resumes, or switch to `LLM_PROVIDER=ollama`. |
+| `Qdrant is not reachable` | Start it: `docker compose up -d`. |
+| On Ollama, agents ignore part of a long prompt | Ollama cuts prompts longer than its context length. Raise it to at least 32K (see [§2](#2-install)). |
+| `the UI needs Streamlit` | Start the UI with the extra: `uv run --extra ui bench ui`. |
+| A change to a prompt or type seems to redo too much | That's the fingerprint: everything that depends on the change is redone. Use `--doc` to limit a run to some PDFs. |
+
+`bench index` only ever rebuilds the local Qdrant test bed.
