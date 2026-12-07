@@ -145,6 +145,7 @@ def test_a_golden_set_holds_one_track_carries_verdicts_and_is_never_rewritten(bo
     assert len(list((config.DATA_DIR / "golden").glob("*.json"))) == 2
     reviews = json.loads((config.DATA_DIR / "reviews.json").read_text())
     assert reviews[question["uid"]]["text"] == question["question"] and reviews[fact["uid"]]["kind"] == "fact"
+    assert reviews[question["uid"]]["id"] == question["question_id"]  # so a later version at that id can show it
     assert runner.invoke(cli.app, ["review", question["uid"], "--verdict", "clear"]).exit_code == 0
     assert question["uid"] not in json.loads((config.DATA_DIR / "reviews.json").read_text())
 

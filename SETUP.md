@@ -124,7 +124,7 @@ uv run bench golden --track general --approved-only         # only the facts and
 - **Never overwritten.** Exporting an unchanged set reuses its files; any change (a new question, a verdict) makes new files.
 - **Refused** while the track fails a check.
 
-**Your review.** `bench review` records a verdict on any fact or question by its `uid` (in the golden files and the workbook) in `data/reviews.json`, with your note and the item's text. Verdicts never change what is generated (the regex audit decides that); golden sets carry them, and `--approved-only` keeps approved items. It takes its own lock, so you can review while a stage runs.
+**Your review.** The UI's **Review** tab, or `bench review`, records a verdict on any fact or question by its `uid` (in the golden files and the workbook) in `data/reviews.json`, with your note and the item's text. Verdicts never change what is generated (the regex audit decides that); golden sets carry them, and `--approved-only` keeps approved items. It takes its own lock, so you can review while a stage runs.
 
 Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
 
@@ -159,7 +159,7 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 | Overview | counts, every check, and the latest scoring's report |
 | Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes and downloads golden sets |
 | PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
-| Explore | a section's text with its facts, questions and rejections; the evidence highlighted |
+| Review | per track, PDF and section: the text with each fact in its own colour, answers underlined and rejections dotted red; a card per fact and question with why the agents chose it, and buttons to approve it, mark it wrong or needing a fix, with a note. Never shows search results |
 | Templates | final templates and drafts with their generation numbers; edit, draft from PDFs, revise and finalise; switches and a section's templates |
 | Results | a scoring's questions: the rank of the first passage holding the answer, the outcome, and the passages returned, those holding the answer marked |
 | Configure | groups of PDFs, and the question types and word lists |

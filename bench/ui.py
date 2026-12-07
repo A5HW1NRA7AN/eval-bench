@@ -100,20 +100,48 @@ def now(args: list[str], text: str | None = None) -> tuple[bool, str]:
     return done.returncode == 0, (done.stdout + done.stderr).strip()
 
 
-def marked(text: str, spans: list[tuple[int, int]]) -> str:
-    """The text as HTML with the spans highlighted (overlapping spans merged)."""
-    merged: list[list[int]] = []
-    for a, b in sorted(spans):
-        if merged and a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    out, at = [], 0
-    for a, b in merged:
-        out += [html.escape(text[at:a]), f"<mark>{html.escape(text[a:b])}</mark>"]
-        at = b
-    out.append(html.escape(text[at:]))
-    return "<div style='white-space:pre-wrap;font-size:0.9em'>" + "".join(out) + "</div>"
+PAINT = """<style>
+.review-text {white-space: pre-wrap; font-size: 0.9em; line-height: 1.6; max-height: 78vh; overflow-y: auto; padding: 8px 10px;
+              border: 1px solid rgba(128,128,128,.35); border-radius: 6px}
+.review-text .fact {color: #111; border-radius: 2px}
+.review-text .f0 {background: #fde68a} .review-text .f1 {background: #bfdbfe} .review-text .f2 {background: #bbf7d0}
+.review-text .f3 {background: #fbcfe8} .review-text .f4 {background: #ddd6fe} .review-text .f5 {background: #fed7aa}
+.review-text .f6 {background: #a5f3fc} .review-text .f7 {background: #d9f99d}
+.review-text .ans {text-decoration: underline 2px; text-underline-offset: 3px; font-weight: 600}
+.review-text .rej {border-bottom: 2px dotted #c62828}
+.review-text .sel {outline: 2px solid #e11d48; outline-offset: 1px}
+</style>"""
+COLOURS = 8  # fact colours, cycled
+
+
+def painted(text: str, spans: list[tuple[int, int, str, str]]) -> str:
+    """The text as HTML with each span (start, end, CSS classes, tooltip) marked. Where spans overlap, the piece carries
+    every class and every tooltip, so nothing hides another."""
+    spans = [(max(0, a), min(len(text), b), c, t) for a, b, c, t in spans if a < b]
+    cuts = sorted({0, len(text), *(x for a, b, _, _ in spans for x in (a, b))})
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        on = [(c, t) for s, e, c, t in spans if s <= a and b <= e]
+        piece = html.escape(text[a:b])
+        if on:
+            classes = " ".join(dict.fromkeys(" ".join(c for c, _ in on).split()))
+            tip = html.escape(" | ".join(dict.fromkeys(t for _, t in on if t)), quote=True)
+            piece = f'<span class="{classes}" title="{tip}">{piece}</span>'
+        out.append(piece)
+    return f"<div class='review-text'>{''.join(out)}</div>"
+
+
+def answer_spans(question: dict[str, Any], segment_id: str) -> list[tuple[int, int]]:
+    """Where each part of a question's answer sits in this section: inside its evidence quotes, found as the audit finds it."""
+    from bench.verify import find
+    out = []
+    for ev in question.get("evidence", []):
+        if ev["segment_id"] != segment_id:
+            continue
+        for part in (question.get("answer") or "").split(";"):
+            if hit := find(part.strip(), ev["quote"]):
+                out.append((ev["start"] + hit[0], ev["start"] + hit[1]))
+    return out
 
 
 def tail_rows(path: Path, n: int) -> list[dict[str, Any]]:
@@ -193,8 +221,8 @@ def main() -> None:
     def rows(path: Path) -> list[dict[str, Any]]:
         return rows_at(str(path), path.stat().st_mtime if path.exists() else 0.0)
 
-    tabs = st.tabs(["Overview", "Pipeline", "PDFs", "Explore", "Templates", "Results", "Configure", "Agent calls", "Compare"])
-    for tab, page in zip(tabs, (overview, pipeline, pdfs, explore, templates_tab, results, configure, agent_calls, compare)):
+    tabs = st.tabs(["Overview", "Pipeline", "PDFs", "Review", "Templates", "Results", "Configure", "Agent calls", "Compare"])
+    for tab, page in zip(tabs, (overview, pipeline, pdfs, review, templates_tab, results, configure, agent_calls, compare)):
         with tab:
             page(st, rows, running=running, provider=provider)
 
@@ -295,42 +323,146 @@ def pdfs(st: Any, rows: Any, running: str | None, **_: Any) -> None:
         st.success(f"Saved {len(uploads)}. Run 1 Segment (Pipeline tab) to read them in.")
 
 
-def explore(st: Any, rows: Any, **_: Any) -> None:
-    import pandas as pd
+VERDICTS = (("✓ Approve", "approved"), ("✗ Wrong", "wrong"), ("⚠ Needs fix", "needs-fix"), ("Clear", "clear"))
+SHOWN = {"approved": "✓ approved", "wrong": "✗ wrong", "needs-fix": "⚠ needs fix"}
 
-    from bench import facts, questions, segments, templates
+
+def judge(st: Any, uid: str, item_id: str, reviews: dict[str, dict], earlier: dict[str, tuple[str, dict]]) -> None:
+    """A person's verdict on one fact or question: its state, a note, and the buttons (`bench review`, its own lock,
+    so you can review during a run). A verdict given to an earlier version at the same id is shown beside it."""
+    mine = reviews.get(uid, {})
+    if not mine and (old := earlier.get(item_id)) and old[0] != uid:
+        st.caption(f"An earlier version at {item_id} was reviewed: {SHOWN.get(old[1]['verdict'], old[1]['verdict'])} · "
+                   f"\"{old[1]['text'][:120]}\"" + (f" · note: {old[1]['note']}" if old[1].get("note") else ""))
+    cols = st.columns([4, 1, 1, 1, 1])
+    note = cols[0].text_input("Note", value=mine.get("note", ""), key=f"note-{uid}", label_visibility="collapsed",
+                              placeholder=SHOWN.get(mine.get("verdict"), "not reviewed") + " · note (optional)")
+    for col, (label, verdict) in zip(cols[1:], VERDICTS):
+        if col.button(label, key=f"{verdict}-{uid}", disabled=verdict == "clear" and not mine,
+                      type="primary" if mine.get("verdict") == verdict else "secondary"):
+            ok, out = now(["review", uid, "--verdict", verdict, "--note", note])
+            if not ok:
+                st.session_state["said-r"] = out
+            st.rerun()
+
+
+def review(st: Any, rows: Any, **_: Any) -> None:
+    from bench import export, facts, questions, segments, templates
     used = [s for s in rows(segments.SEGMENTS) if s["use_for_questions"]]
     if not used:
         st.info("No sections yet: run 1 Segment.")
         return
-    pdf_name = st.selectbox("PDF", sorted({s["file_name"] for s in used}))
+    st.write("Check by hand what the agents took from each section. Each fact has its own colour in the text, its answers are "
+             "underlined, and red dots mark what the audit rejected (hover for why). Your verdicts are saved by `bench review` "
+             "and carried into golden sets; they never change what is generated. No search result is shown here.")
+    cols = st.columns([1, 2, 2, 3])
+    track = cols[0].radio("Track", ["general", "templates"])
+    tmpl_rows = templates.pdf_rows()
+    names = sorted(templates.templates())
+    chosen = cols[1].multiselect("Templates", names, default=names, disabled=track != "templates")
+    pdf_name = cols[2].selectbox("PDF", sorted({s["file_name"] for s in used}))
     mine = [s for s in used if s["file_name"] == pdf_name]
-    sid = st.selectbox("Section", [s["segment_id"] for s in mine], format_func=lambda x: f"{x} · {next(s['title'] for s in mine if s['segment_id'] == x)}")
+    sid = cols[3].selectbox("Section", [s["segment_id"] for s in mine],
+                            format_func=lambda x: f"{x} · {next(s['title'] for s in mine if s['segment_id'] == x)}")
     section = next(s for s in mine if s["segment_id"] == sid)
-    own = {r["segment_id"]: r for r in rows(facts.FACTS)}.get(sid, {"facts": [], "rejected": []})
-    tsec = templates.by_section(templates.pdf_rows()).get(sid, {"facts": [], "questions": [], "rejected": [], "rejected_facts": []})
-    general = questions.question_rows()
-    gq = [q for r in general for q in r["questions"] if q.get("segment_id") == sid or any(ev["segment_id"] == sid for ev in q["evidence"])]
-    gx = [x for r in general for x in r["rejected"] if (x.get("segment_id") or (x["fact_ids"][0].rsplit(":", 1)[0] if x["fact_ids"] else "")) == sid]
-    qs = [{**q, "set": "general"} for q in gq] + [{**q, "set": "template"} for q in tsec["questions"]]
+    reviews = export.load_reviews()
+    earlier = {r["id"]: (u, r) for u, r in reviews.items() if r.get("id")}
+    if track == "general":
+        frow = {r["segment_id"]: r for r in rows(facts.FACTS)}.get(sid, {"facts": [], "rejected": []})
+        kept, rejected_facts = frow["facts"], frow["rejected"]
+        qrows = questions.question_rows()
+        plan = {(r["group"], it["id"]): it for r in qrows for it in r["plan"]["items"]}
+        asked = [{**q, "_why": plan.get((r["group"], q.get("item")), {})} for r in qrows for q in r["questions"]
+                 if q.get("segment_id") == sid or any(ev["segment_id"] == sid for ev in q["evidence"])]
+        rejected_q = [x for r in qrows for x in r["rejected"] if (x.get("segment_id") or (x["fact_ids"] or [":"])[0].rsplit(":", 1)[0]) == sid]
+        all_items = [f["uid"] for r in rows(facts.FACTS) for f in r["facts"]] + [q["uid"] for r in qrows for q in r["questions"]]
+    else:
+        here = templates.by_section(tmpl_rows).get(sid, {"facts": [], "questions": [], "rejected_facts": [], "rejected": []})
+        kept = [f for f in here["facts"] if f["template"] in chosen]
+        rejected_facts = [x for x in here["rejected_facts"] if x.get("template") in chosen]
+        rejected_q = [x for x in here["rejected"] if x.get("template") in chosen]
+        entries = {e["id"]: e for r in tmpl_rows if r["file_name"] == pdf_name for e in r["entries"]}
+        asked = [q for q in here["questions"] if q["template"] in chosen]
+        all_items = [x["uid"] for x in templates.current_questions("facts") + templates.current_questions() if x["template"] in chosen]
+        cat = next((r["sections"].get(sid) for r in tmpl_rows if r["file_name"] == pdf_name), None)
+        st.caption(f"This section's templates: {', '.join(cat['templates']) or 'none'} (decided by {cat['by']})" if cat else
+                   "This section has no template row yet: run Template questions.")
+
+    shown_items = [f["uid"] for f in kept] + [q["uid"] for q in asked]
+    done_here = sum(u in reviews for u in shown_items)
+    done_all = sum(u in reviews for u in all_items)
+    cols = st.columns(2)
+    cols[0].progress(done_here / len(shown_items) if shown_items else 0.0, text=f"This section: {done_here} of {len(shown_items)} reviewed")
+    cols[1].progress(done_all / len(all_items) if all_items else 0.0, text=f"The whole {track} track: {done_all} of {len(all_items)} reviewed")
+    if said := st.session_state.pop("said-r", None):
+        st.error(said)
+
+    number = {f["fact_id"]: k for k, f in enumerate(kept, start=1)}
+    focus = st.selectbox("Outline", ["nothing"] + [f"F{number[f['fact_id']]}: {f['claim'][:80]}" for f in kept]
+                         + [f"{q['question_id']}: {q['question'][:80]}" for q in asked])
+    spans = []
+    for f in kept:
+        k = number[f["fact_id"]]
+        outlined = " sel" if focus.startswith(f"F{k}:") else ""
+        spans.append((f["start"], f["end"], f"fact f{(k - 1) % COLOURS}{outlined}", f"F{k}: {f['claim']}"))
+    for q in asked:
+        outlined = " sel" if focus.startswith(f"{q['question_id']}:") else ""
+        spans += [(a, b, f"ans{outlined}", f"answer to {q['question_id']}: {q['question']}") for a, b in answer_spans(q, sid)]
+    for x in rejected_facts:
+        where = (x["start"], x["end"]) if "start" in x else find_in(x.get("quote", ""), section["text"])
+        if where:
+            spans.append((*where, "rej", f"rejected fact: {x['reason']}"))
+
     left, right = st.columns([3, 2])
-    with right:
-        st.markdown(f"**Facts** ({len(own['facts'])} general, {len(tsec['facts'])} template)")
-        st.dataframe(pd.DataFrame([{"fact_id": f["fact_id"], "claim": f["claim"]} for f in own["facts"] + tsec["facts"]]), hide_index=True, width="stretch")
-        st.markdown(f"**Questions** ({len(qs)})")
-        pick = st.dataframe(pd.DataFrame([{"id": q["question_id"], "set": q["set"], "type": q["type"], "question": q["question"],
-                                           "answer": q.get("answer") or q.get("absent_term")} for q in qs]),
-                            hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row")
-        picked = qs[pick.selection.rows[0]] if pick.selection.rows else None
-        rejected = own["rejected"] + gx + tsec["rejected_facts"] + tsec["rejected"]
-        with st.expander(f"Rejected by the regex audit ({len(rejected)})"):
-            st.dataframe(pd.DataFrame([{"what": x.get("question") or x.get("claim"), "reason": x["reason"]} for x in rejected]),
-                         hide_index=True, width="stretch")
     with left:
-        spans = ([(ev["start"], ev["end"]) for ev in picked["evidence"] if ev["segment_id"] == sid] if picked else
-                 [(f["start"], f["end"]) for f in own["facts"] + tsec["facts"]])
-        st.caption("Highlighted: the selected question's evidence" if picked else "Highlighted: every fact's quote (select a question to see its evidence)")
-        st.markdown(marked(section["text"], spans), unsafe_allow_html=True)
+        st.markdown(PAINT + painted(section["text"], spans), unsafe_allow_html=True)
+    with right:
+        by_fact = {f["fact_id"]: [] for f in kept}
+        elsewhere = []
+        for q in asked:
+            (by_fact[q["fact_ids"][0]] if q["fact_ids"] and q["fact_ids"][0] in by_fact else elsewhere).append(q)
+        for f in kept:
+            k = number[f["fact_id"]]
+            with st.container(border=True):
+                st.markdown(f"**F{k}** · {f['claim']}")
+                if track == "templates":
+                    e = entries.get(f.get("entry"), {})
+                    why = (f"{f['template']}.{f['intent']} · subject **{f['subject']}** · reader: \"{e.get('detail', '')}\""
+                           + (f" · brief: {f['brief']}" if f.get("brief") else ""))
+                else:
+                    why = f"{f.get('kind', '')} · topic: {f.get('topic', '')}"
+                st.caption(f"Why: {why} · pages {f['pages'][0]}-{f['pages'][-1]} · AI reviewer: {f.get('review', {}).get('verdict', '-')}")
+                judge(st, f["uid"], f["fact_id"], reviews, earlier)
+                for q in by_fact[f["fact_id"]]:
+                    question_card(st, q, track, reviews, earlier)
+        if elsewhere:
+            with st.container(border=True):
+                st.markdown("**Questions that pair this section with another**")
+                for q in elsewhere:
+                    question_card(st, q, track, reviews, earlier)
+        rejected = [("fact", x.get("claim", ""), x["reason"]) for x in rejected_facts] + [("question", x["question"], x["reason"]) for x in rejected_q]
+        with st.expander(f"Rejected by the regex audit ({len(rejected)})"):
+            for what, text, reason in rejected:
+                st.markdown(f"- *{what}:* {text}  \n  **why:** {reason}")
+
+
+def find_in(quote: str, text: str) -> tuple[int, int] | None:
+    from bench.verify import find
+    return find(quote, text) if quote else None
+
+
+def question_card(st: Any, q: dict[str, Any], track: str, reviews: dict[str, dict], earlier: dict[str, tuple[str, dict]]) -> None:
+    """A question under its fact: the question and answer, why it was written, the AI reviewer's flag and your verdict."""
+    st.markdown(f"↳ **{q['question_id']}** ({q['type']}) {q['question']}  \n"
+                f"answer: *{q.get('answer') or ('none: asks about ' + q['absent_term'] if q.get('absent_term') else '')}*")
+    plan = q.get("_why") or {}
+    why = (f"planned by {plan.get('by')}" + (f" · brief: {plan['brief']}" if plan.get("brief") else "")
+           + (f" · {plan['replaces']} → {plan['absent_term']}" if plan.get("absent_term") else "")) if track == "general" else (
+        f"{q['template']}.{q['intent']} · subject {q['subject']}")
+    review = q.get("review", {})
+    st.caption(f"Why: {why} · facts {', '.join(q['fact_ids'])} · AI reviewer: {review.get('verdict', '-')}"
+               + (f" ({review['reason']})" if review.get("reason") else "") + (f" · repaired after: {q['repair_of']}" if q.get("repair_of") else ""))
+    judge(st, q["uid"], q["question_id"], reviews, earlier)
 
 
 def results(st: Any, rows: Any, **_: Any) -> None:
