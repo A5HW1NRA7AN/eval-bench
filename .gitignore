@@ -1,8 +1,10 @@
-# Secrets: every .env and *.env file except the example, and Postman environments (they can hold keys)
+# Secrets: every .env and *.env file except the example, Postman environments (they can hold keys),
+# and private Postman collections (internal hosts)
 .env*
 *.env
 !.env.example
 *.postman_environment.json
+postman/local/
 
 # Inputs: PDFs are never committed (some are licensed)
 pdfs/

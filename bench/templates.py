@@ -11,7 +11,8 @@ facts and questions cover.
 The intent audit (regex, after the fact rules): a cue word in the text the audit reads around the quote (`near`:
 the headings of its pages and up to CUE_BEFORE characters before it), a figure intent's answer shape, and the
 subject named in or up to SUBJECT_BEFORE characters before the quote, its headings or the document title.
-A template question must pass its style's rules, name its subject and not repeat a general question.
+A template question must pass its style's rules and name its subject. The template and general tracks never
+consult each other: a golden set holds one track.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from bench import questions as question_stage
 from bench.config import DATA_DIR, ROOT, BenchError, question_types
 from bench.pdf import PAGES, read_jsonl, write_text
 from bench.segments import heading_path, load_segments, page_at
@@ -35,7 +35,6 @@ from bench.verify import (
     has_shape,
     kept_fact_problem,
     name_pattern,
-    plain,
     question_problem,
 )
 
@@ -304,25 +303,22 @@ def template_fact_problem(fact: dict[str, Any], segment: dict[str, Any], tmpls: 
     return None if names(fact["subject"], around) else f"subject \"{fact['subject']}\" isn't named in or just before the quote, its headings or the document title"
 
 
-def template_question_problem(q: dict[str, Any], facts: dict[str, dict], kinds: dict[str, dict], corpus: str,
-                              general: set[str]) -> str | None:
-    """Why a template question fails the audit, or None: its style's rules, its subject named, and new."""
+def template_question_problem(q: dict[str, Any], facts: dict[str, dict], kinds: dict[str, dict], corpus: str) -> str | None:
+    """Why a template question fails the audit, or None: its style's rules and its subject named. The general track is
+    never consulted: the two tracks are exported apart, never mixed."""
     if q["type"] not in kinds:
         return f"style {q['type']} is no longer used"
     if problem := question_problem(q, facts, kinds[q["type"]]["rules"], corpus):
         return problem
     subject = facts[q["fact_ids"][0]]["subject"]
-    if not mentions(subject, q["question"]):
-        return f"doesn't name its subject \"{subject}\""
-    return "same as a general question" if plain(q["question"]) in general else None
+    return None if mentions(subject, q["question"]) else f"doesn't name its subject \"{subject}\""
 
 
-def inputs() -> tuple[dict[str, Template], dict[str, Any], dict[str, dict], str, set[str]]:
-    """(templates, topics, styles, the library's text, the general questions) that rows are made and audited with."""
+def inputs() -> tuple[dict[str, Template], dict[str, Any], dict[str, dict], str]:
+    """(templates, topics, styles, the library's text) that rows are made and audited with."""
     tmpls = templates()
-    general = {plain(q["question"]) for row in question_stage.question_rows() for q in row["questions"]}
     corpus = "\n".join(p["text"] for p in read_jsonl(PAGES)) if PAGES.exists() else ""  # only absent terms need it
-    return tmpls, load_topics(), styles(tmpls), corpus, general
+    return tmpls, load_topics(), styles(tmpls), corpus
 
 
 def pdf_rows() -> list[dict[str, Any]]:
@@ -348,7 +344,7 @@ def categorised(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def row_problems(row: dict[str, Any], segments: dict[str, dict[str, Any]], tmpls: dict[str, Template],
-                 kinds: dict[str, dict], corpus: str, general: set[str]) -> list[str]:
+                 kinds: dict[str, dict], corpus: str) -> list[str]:
     """Kept facts and questions of a PDF's row that no longer pass the audit, as 'id (reason)'."""
     by_id = {f["fact_id"]: f for f in row["facts"]}
     found = []
@@ -358,14 +354,15 @@ def row_problems(row: dict[str, Any], segments: dict[str, dict[str, Any]], tmpls
                        else kept_fact_problem(f, segment) or template_fact_problem(f, segment, tmpls)):
             found.append(f"{f['fact_id']} ({problem})")
     return found + [f"{q['question_id']} ({p})" for q in row["questions"]
-                    if (p := template_question_problem(q, by_id, kinds, corpus, general))]
+                    if (p := template_question_problem(q, by_id, kinds, corpus))]
 
 
-def current_questions() -> list[dict[str, Any]]:
-    """Template questions whose template and intent are switched on for their section now: what evaluate scores."""
+def current_questions(field: str = "questions") -> list[dict[str, Any]]:
+    """Template questions (or, with field="facts", template facts) whose template and intent are switched on for their
+    section now: what is scored and exported."""
     rows = pdf_rows()
     if not rows:
         return []
     tmpls, topics, saved = templates(), load_topics(), categorised(rows)
     on = {s["segment_id"]: active(s, tmpls, topics, saved) for s in load_segments() if s["use_for_questions"]}
-    return [q for r in rows for q in r["questions"] if q["intent"] in on.get(q["segment_id"], {}).get(q["template"], [])]
+    return [x for r in rows for x in r[field] if x["intent"] in on.get(x["segment_id"], {}).get(x["template"], [])]

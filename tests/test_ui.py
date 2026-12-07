@@ -35,7 +35,7 @@ def test_every_pipeline_button_names_a_cli_command():
     commands = typer.main.get_command(cli.app).commands
     for args in ui.STAGES.values():
         group = commands[args[0]]
-        assert len(args) == 1 or args[1] in group.commands, args
+        assert len(args) == 1 or args[1].startswith("-") or args[1] in group.commands, args
 
 
 def test_bench_group_saves_known_pdfs_once(isolated):

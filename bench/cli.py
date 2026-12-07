@@ -1,5 +1,6 @@
-"""`bench` command line: the pipeline stages (segment, facts, questions, templates run, index, evaluate, or all of
-them with run), then checks, exports, comparisons, template and group settings, and the web UI."""
+"""`bench` command line: the pipeline stages (segment, facts, questions, templates run, index, evaluate, or a track's
+stages with run), then checks, the workbook, golden sets and your verdicts, comparisons, template and group settings,
+and the web UI."""
 
 from __future__ import annotations
 
@@ -122,24 +123,32 @@ def evaluate() -> None:
 
 @app.command()
 @_command(writes=True)
-def run(no_templates: bool = typer.Option(False, "--no-templates", help="Skip the template questions stage")) -> None:
-    """Run every stage in order, checking each stage's output before the next one starts."""
+def run(track: str = typer.Option("both", help="general (facts and general questions), templates (template facts and "
+                                                  "questions) or both; each track's golden set is written apart")) -> None:
+    """Run a track's stages in order, checking each stage's output before the next one starts, then write the workbook
+    and each track's golden set (data/golden/)."""
     from bench.checks import print_checks
     from bench.evaluate import run_evaluate
-    from bench.export import run_export
+    from bench.export import TRACKS, golden, run_export
     from bench.facts import run_facts
     from bench.orchestrator import run_questions, run_templates
     from bench.segments import run_segments
     from bench.testbed import run_index
 
-    stages = {"segment": run_segments, "facts": run_facts, "questions": run_questions,
-              **({} if no_templates else {"templates": run_templates}), "index": run_index, "evaluate": run_evaluate}
+    tracks = list(TRACKS) if track == "both" else [track]
+    if not set(tracks) <= set(TRACKS):
+        raise BenchError("track must be general, templates or both")
+    stages = {"segment": run_segments, **({"facts": run_facts, "questions": run_questions} if "general" in tracks else {}),
+              **({"templates": run_templates} if "templates" in tracks else {}),
+              **({"index": run_index, "evaluate": run_evaluate} if "general" in tracks else {})}  # the test bed scores both tracks
     for name, stage in stages.items():
         typer.echo(f"\n== {name}")
         stage()
         if not print_checks([name]):
             raise BenchError(f"stopped: the {name} output failed a check")
     run_export()
+    for t in tracks:
+        golden(t)
 
 
 @app.command()
@@ -151,13 +160,30 @@ def export() -> None:
     run_export()
 
 
-@app.command()
+@app.command(name="golden")
 @_command(writes=True)
-def testset() -> None:
-    """Write the test set to hand to another team -> data/testset.json and data/testset.csv."""
-    from bench.export import run_testset
+def golden_set(track: str = typer.Option(..., help="general or templates: a golden set holds one track, never both"),
+               templates: str = typer.Option("", help="Templates, comma-separated (templates track; all switched-on ones if left out)"),
+               approved_only: bool = typer.Option(False, "--approved-only", help="Only facts and questions you approved (bench review)")) -> None:
+    """Write one track's golden set: its facts and questions, with evidence, verdicts and a header ->
+    data/golden/golden-qa_<track>_<n>pdfs_<date>_<id>.json and .csv. An unchanged set reuses its files."""
+    from bench.export import golden
 
-    run_testset()
+    if track == "general" and templates:
+        raise BenchError("--templates is for the templates track")
+    golden(track, [t.strip() for t in templates.split(",") if t.strip()], approved_only)
+
+
+@app.command()
+@_command()
+def review(uids: list[str] = typer.Argument(..., help="uids of facts or questions (in golden files, the workbook and the UI)"),
+           verdict: str = typer.Option(..., help="approved, wrong, needs-fix, or clear to remove a verdict"),
+           note: str = typer.Option("", help="Why, or what needs fixing")) -> None:
+    """Record your verdict on facts or questions (data/reviews.json). It never changes what is generated; golden sets carry
+    it, and --approved-only keeps approved items. Takes its own lock, so you can review while a stage runs."""
+    from bench.export import review as record
+
+    record(uids, verdict, note)
 
 
 @app.command()
@@ -334,7 +360,7 @@ def compare(a: str = typer.Argument(..., help="A run in data/runs/, or 'current'
 @app.command()
 @_command()
 def score(path: str = typer.Argument(..., help="JSONL: one {\"uid\": ..., \"passages\": [text, ...]} per question, best first")) -> None:
-    """Score another search system by the text it returned for the test set (data/testset.json) -> data/score-<file>.md."""
+    """Score another search system by the text it returned for the golden questions (data/golden/) -> data/score-<file>.md."""
     from pathlib import Path
 
     from bench.evaluate import score_external

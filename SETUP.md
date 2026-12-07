@@ -9,7 +9,7 @@ How to install eval-bench, run the pipeline and read its results. For what the p
 3. [Configure](#3-configure)
 4. [Add PDFs](#4-add-pdfs)
 5. [Run the pipeline](#5-run-the-pipeline)
-6. [Check and read the results](#6-check-and-read-the-results)
+6. [Check, review and export golden sets](#6-check-review-and-export-golden-sets)
 7. [Web UI](#7-web-ui)
 8. [Workspaces](#8-workspaces)
 9. [Choose the model](#9-choose-the-model)
@@ -81,13 +81,15 @@ The pipeline reads each PDF's text layer and doesn't run OCR: a page without usa
 
 ## 5. Run the pipeline
 
-Run everything:
+The questions come in two **tracks** that are never mixed: the *general* track (facts, then general questions, covering every section) and the *templates* track (questions aimed at what people ask about a kind of document, see [§10](#10-templates-groups-and-question-types)). Run one or both:
 
 ```bash
-uv run bench run                 # segment → facts → questions → templates run → index → evaluate → export
+uv run bench run                     # both tracks: segment → facts → questions → templates run → index → evaluate
+uv run bench run --track general     # segment → facts → questions → index → evaluate
+uv run bench run --track templates   # segment → templates run
 ```
 
-Each stage's output is checked before the next one starts. `--no-templates` skips the template questions.
+Each stage's output is checked before the next one starts. A run ends by writing the workbook and one golden set per track it ran (see [§6](#6-check-review-and-export-golden-sets)). The test bed scores both tracks, so `index` and `evaluate` run with the general track.
 
 Or run one stage at a time:
 
@@ -115,13 +117,26 @@ Useful options:
 
 Only one writing command runs at a time per data folder.
 
-## 6. Check and read the results
+## 6. Check, review and export golden sets
 
 ```bash
-uv run bench check               # every stage's saved output, without the LLM (or one stage: bench check facts)
-uv run bench export              # everything in one workbook: data/bench.xlsx
-uv run bench testset             # the test set to hand over: data/testset.json and data/testset.csv
+uv run bench check                                          # every stage's saved output, without the LLM (or one stage: bench check facts)
+uv run bench export                                         # everything in one workbook: data/bench.xlsx
+uv run bench golden --track general                         # the general track's golden set
+uv run bench golden --track templates                       # the templates track: every switched-on template
+uv run bench golden --track templates --templates animal_care,govt_scheme   # only these templates
+uv run bench review <uid> [<uid> ...] --verdict approved    # or wrong, needs-fix, clear; --note "why"
+uv run bench golden --track general --approved-only         # only the facts and questions you approved
 ```
+
+**A golden set** is what you hand over: one track's facts and questions, never both tracks in one file. It is written to `data/golden/` as JSON and CSV, named after what it holds, for example `golden-qa_templates-animal_care_4pdfs_2026-12-07_56d517a0d433.json`:
+- **Name:** the track (and its templates), how many PDFs, the date, and an id computed from the content and the verdicts.
+- **JSON:** a `golden` header (track, templates, PDFs, models, code version, counts by type, intent, split and verdict, and the generation numbers), then `facts` (claim, verbatim quote, PDF, pages, position) and `questions` (answer, evidence, the facts they come from, split, verdict).
+- **CSV:** the same facts and questions in one sheet, with a `kind` column; cells can't run as formulas.
+- **Never overwritten.** Exporting an unchanged set reuses its files; any change (a new question, a verdict) makes new files.
+- **Refused** while the track fails a check.
+
+**Your review.** `bench review` records a verdict on any fact or question by its `uid` (in the golden files and the workbook) in `data/reviews.json`, with your note and the item's text. Verdicts never change what is generated (the regex audit decides that); golden sets carry them, and `--approved-only` keeps approved items. It takes its own lock, so you can review while a stage runs.
 
 Start with `data/report.md`. Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
 
@@ -130,7 +145,8 @@ Start with `data/report.md`. Every agent call is shown live in the terminal: wha
 | File | What it holds |
 |---|---|
 | `report.md`, `results.jsonl` | the scored report, and each question's top 100 chunks with its scores and split |
-| `testset.json`, `testset.csv` | every current question with its answer, evidence (PDF, pages, verbatim quote, position), split and stable id |
+| `golden/` | every golden set written, as JSON and CSV (see above) |
+| `reviews.json` | your verdicts on facts and questions, by uid |
 | `bench.xlsx` | every stage's output, the scores and the agent calls, as readable sheets |
 | `pages.jsonl`, `ingest.jsonl` | each page's clean text and status; per PDF, how its table of contents was used |
 | `segments.jsonl` | the sections, with their text, page map and headings |
@@ -144,7 +160,7 @@ Start with `data/report.md`. Every agent call is shown live in the terminal: wha
 | `trace.jsonl`, `cache/` | every agent call (prompt, output, tokens, time), and every LLM answer |
 | `qdrant/`, `ui/` | Qdrant's storage; the UI's command logs and uploads |
 
-To look at the local services directly, import `postman/eval-bench.postman_collection.json` into Postman. It browses the test bed's chunks, filters them by PDF or section, runs a semantic search and lists the Ollama models.
+To look at the local services directly, import `postman/eval-bench.postman_collection.json` into Postman. It browses the test bed's chunks, filters them by PDF or section, runs a semantic search and lists the Ollama models. Collections for other teams' services, which name internal hosts, go in `postman/local/`, which is git-ignored.
 
 ## 7. Web UI
 
@@ -157,7 +173,7 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 | Tab | What it shows or does |
 |---|---|
 | Overview | counts, every check and the scored report |
-| Pipeline | runs any stage, or all of them, plus export, test set and coverage, with live logs and downloads |
+| Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes and downloads golden sets |
 | PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
 | Explore | a section's text with its facts, questions and rejections; the evidence highlighted |
 | Results | each question's rank, and what the search returned instead |
@@ -217,14 +233,14 @@ These choices are saved in `data/topics.json`. A PDF in no group is paired only 
 
 Any search system can be scored from the passage text it returns, without access to its index:
 
-1. Write the test set: `uv run bench testset` → `data/testset.json`.
-2. Search with every question in its `items`, and write one line per question to a JSONL file, the passages best first:
+1. Write a golden set: `uv run bench golden --track general` (or `--track templates`) → `data/golden/golden-qa_….json`.
+2. Search with every question in it, and write one line per question to a JSONL file, the passages best first:
    ```python
    import json
 
-   testset = json.load(open("data/testset.json"))
+   golden = json.load(open("data/golden/golden-qa_general_5pdfs_2026-12-07_4dbc7225181c.json"))  # your file
    with open("results.jsonl", "w") as out:
-       for q in testset["items"]:
+       for q in golden["questions"]:
            passages = my_search(q["question"], k=10)   # your system: a list of passage texts, best first
            out.write(json.dumps({"uid": q["uid"], "passages": passages}) + "\n")
    ```

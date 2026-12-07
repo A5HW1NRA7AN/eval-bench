@@ -236,7 +236,7 @@ def save_run(questions: list[dict[str, Any]], question_rows: list[dict[str, Any]
     numbers = stats(read_jsonl(FACTS), question_rows, results)
     numbers["questions"]["generation"] = question_stats(question_rows)
     if template_rows:
-        numbers["templates"] = {"generation": generation_stats(template_rows, questions)}
+        numbers["templates"] = {"generation": generation_stats(template_rows)}
     if templated:
         numbers["templates"]["retrieval"] = {"by_intent": with_intervals(summary(templated, "intent")), "by_method": by_method(templated)}
     write_text(folder / "stats.json", json.dumps(numbers, indent=1, ensure_ascii=False))
@@ -434,7 +434,7 @@ def score_external(path: Path) -> str:
         scored.append({"set": kind, "type": q["type"], "split": split_of(q), "rr": 1 / first if first else 0.0,
                        **{f"hit@{k}": float(first is not None and first <= k) for k in KS}})
     if not answered:
-        raise BenchError(f"{path.name}: no line matches a current answerable question by uid (see data/testset.json)")
+        raise BenchError(f"{path.name}: no line matches a current answerable question by uid (see the uids in a golden file, data/golden/)")
     unknown = len(lines.keys() - {q["uid"] for q, _ in current})
     general, template = ([r for r in scored if r["set"] == kind] for kind in ("general", "template"))
     out = [f"# {path.name} scored by its returned text", "",
