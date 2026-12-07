@@ -4,11 +4,12 @@
 
 LLM agents read the PDFs, extract facts and write questions about them. A **regex audit, not an AI,** checks that every fact and every answer is the PDF's own text. Each kept question carries the exact passage it was written from, so a search can be scored without anyone judging its results. Today the system under test is a local Qdrant test bed built from the same PDFs; any other system can be scored from the text it returns.
 
-> **To install and run it, see [SETUP.md](SETUP.md).**
+> **New here?** The [quick start](#quick-start) gets a first run going, and [SETUP.md](SETUP.md) covers every setting and command.
 
 ## Contents
 
 - [At a glance](#at-a-glance)
+- [Quick start](#quick-start)
 - [How it works](#how-it-works)
 - [Why the questions can be trusted](#why-the-questions-can-be-trusted)
 - [Question types](#question-types)
@@ -17,6 +18,7 @@ LLM agents read the PDFs, extract facts and write questions about them. A **rege
 - [Latest results](#latest-results)
 - [Limitations](#limitations)
 - [Repository layout](#repository-layout)
+- [Contributing](#contributing)
 
 ## At a glance
 
@@ -28,6 +30,21 @@ LLM agents read the PDFs, extract facts and write questions about them. A **rege
 | **Search under test** | A local Qdrant test bed, plus any other system through `bench score` |
 | **Interface** | The `bench` command line and a Streamlit web UI (`bench ui`) |
 | **Stack** | Python 3.11–3.13 with uv, pydantic-ai, PyMuPDF, Qdrant, Docker |
+
+## Quick start
+
+Needs uv, Docker and Ollama, with Ollama's context length set to at least 32K.
+
+```bash
+uv sync --locked                               # Python dependencies
+ollama pull bge-m3 && ollama pull gemma4:12b   # embeddings, and the local LLM
+docker compose up -d                           # the local Qdrant test bed
+cp .env.example .env                           # add the 31B's URL and key here, if you have them
+mkdir -p pdfs && cp /path/to/your/*.pdf pdfs/  # the PDFs to build the benchmark from
+uv run bench run                               # every stage; then read data/report.md
+```
+
+**[SETUP.md](SETUP.md)** explains each step, every setting and option, and what to do when something fails.
 
 ## How it works
 
@@ -214,6 +231,9 @@ vocab.toml              word lists that absent terms come from
 docker-compose.yml      the local Qdrant test bed
 postman/                a Postman collection for the local Qdrant and Ollama
 .env.example            the settings to copy into .env
+.github/                CI (lint and the offline tests) and the pull-request template
 ```
 
-Tests and lint run on every push (`.github/workflows/ci.yml`). Setup, every command and troubleshooting are in **[SETUP.md](SETUP.md)**.
+## Contributing
+
+Every feature or fix goes on its own branch and reaches `main` through a pull request. Each change is checked by CI (lint and the offline tests) and records what changed and why. The steps are in [SETUP.md](SETUP.md#15-contributing).

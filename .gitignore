@@ -1,5 +1,6 @@
-# Secrets: every .env file except the example, and Postman environments (they can hold keys)
+# Secrets: every .env and *.env file except the example, and Postman environments (they can hold keys)
 .env*
+*.env
 !.env.example
 *.postman_environment.json
 

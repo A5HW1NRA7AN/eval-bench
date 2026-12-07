@@ -18,7 +18,8 @@ How to install eval-bench, run the pipeline and read its results. For what the p
 12. [Compare runs](#12-compare-runs)
 13. [Re-runs, caching and fingerprints](#13-re-runs-caching-and-fingerprints)
 14. [Tests](#14-tests)
-15. [Troubleshooting](#15-troubleshooting)
+15. [Contributing](#15-contributing)
+16. [Troubleshooting](#16-troubleshooting)
 
 ## 1. Requirements
 
@@ -261,7 +262,36 @@ uv run bench check                             # the saved data is complete and 
 
 CI runs the lint and the tests on every push and pull request (`.github/workflows/ci.yml`).
 
-## 15. Troubleshooting
+## 15. Contributing
+
+Every change goes on its own branch and reaches `main` through a pull request, so each feature or fix has one place that records what changed, why, and how it was checked.
+
+1. **Branch from an up-to-date `main`.** Prefix the name with what the change is: `feature/`, `fix/`, `docs/` or `chore/`.
+   ```bash
+   git switch main && git pull
+   git switch -c feature/<short-name>
+   ```
+2. **Make the change and check it** with the three commands in [§14](#14-tests).
+3. **Commit only the files you mean to.** Name them instead of using `git add -A`, and look at `git status` first: `.env` files and PDFs are git-ignored, but a key saved under another name would not be.
+   ```bash
+   git add <files>
+   git commit -m "<what changed, and why>"
+   git push -u origin feature/<short-name>
+   ```
+4. **Open a pull request** on GitHub, or with `gh pr create`. Its template asks what changed, why, how it was checked and how it affects the benchmark. CI runs on it.
+5. **Merge when CI is green** with *Squash and merge*, so `main` gets one commit per pull request. Then delete the branch:
+   ```bash
+   git switch main && git pull
+   git branch -d feature/<short-name>
+   ```
+
+Every change keeps the project's rules:
+- Only the regex audit decides what is kept; reviewer agents only flag.
+- No question is kept or dropped because of how a search did on it. Prompt, type and template changes are judged on generation numbers (audit pass rates, coverage, repairs), never on retrieval scores.
+- A change to prompts, question types, templates or `vocab.toml` redoes the rows that depend on it. Say which in the pull request, with the generation numbers before and after.
+- Keys stay in `.env`.
+
+## 16. Troubleshooting
 
 | Message or symptom | What to do |
 |---|---|
