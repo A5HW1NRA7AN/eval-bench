@@ -217,8 +217,8 @@ def _reviewing() -> Iterator[None]:
 
 
 def load_reviews() -> dict[str, dict[str, Any]]:
-    """Your verdicts by content id: {uid: {kind, text, verdict, note, at}}. A verdict on content that later changed stays
-    here, readable by its text, but no longer matches a current item."""
+    """Your verdicts by content id: {uid: {kind, id, text, verdict, note, at}}. A verdict on content that later changed
+    stays here, readable by its text and id (the UI shows it beside the item now at that id), but no longer matches."""
     return json.loads(REVIEWS.read_text()) if REVIEWS.exists() else {}
 
 
@@ -227,8 +227,8 @@ def reviewable() -> dict[str, dict[str, str]]:
     out = {}
     for facts, questions in (([f for r in read_jsonl(FACTS, missing_ok=True) for f in r["facts"]], [q for r in question_rows() for q in r["questions"]]),
                              ([f for r in pdf_rows() for f in r["facts"]], [q for r in pdf_rows() for q in r["questions"]])):
-        out |= {f["uid"]: {"kind": "fact", "text": f["claim"]} for f in facts}
-        out |= {q["uid"]: {"kind": "question", "text": q["question"]} for q in questions}
+        out |= {f["uid"]: {"kind": "fact", "id": f["fact_id"], "text": f["claim"]} for f in facts}
+        out |= {q["uid"]: {"kind": "question", "id": q["question_id"], "text": q["question"]} for q in questions}
     return out
 
 

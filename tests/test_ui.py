@@ -52,8 +52,14 @@ def test_bench_group_saves_known_pdfs_once(isolated):
 
 
 def test_ui_helpers_highlight_safely_and_see_the_lock(isolated):
-    assert ui.marked("a <b> c", [(2, 5)]) == "<div style='white-space:pre-wrap;font-size:0.9em'>a <mark>&lt;b&gt;</mark> c</div>"
-    assert ui.marked("abcdef", [(3, 5), (1, 4)]).count("<mark>") == 1  # overlapping quotes are one highlight
+    assert ui.painted("a <b> c", [(2, 5, "fact f0", 'F1: "x"')]) == (
+        "<div class='review-text'>a <span class=\"fact f0\" title=\"F1: &quot;x&quot;\">&lt;b&gt;</span> c</div>")
+    overlap = ui.painted("abcdef", [(1, 4, "fact f0", "F1"), (3, 5, "fact f1", "F2"), (3, 4, "ans", "")])
+    assert '<span class="fact f0" title="F1">bc</span>' in overlap and '<span class="fact f0 f1 ans" title="F1 | F2">d</span>' in overlap
+    assert '<span class="fact f1" title="F2">e</span>f</div>' in overlap and ui.painted("abc", [(5, 9, "x", "")]).endswith(">abc</div>")
+    q = {"answer": "two hours; antibodies", "evidence": [{"segment_id": "s1", "start": 10, "quote": "Feed within two hours: antibodies."},
+                                                         {"segment_id": "s2", "start": 0, "quote": "two hours"}]}
+    assert ui.answer_spans(q, "s1") == [(22, 31), (33, 43)] and ui.answer_spans(q, "s9") == []
     assert ui.busy() is None
     with cli._writing("facts"):
         assert ui.busy() == f"pid {os.getpid()}: bench facts"  # the command holding the lock, as the sidebar shows it
