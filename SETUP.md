@@ -160,8 +160,9 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 | Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes and downloads golden sets |
 | PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
 | Explore | a section's text with its facts, questions and rejections; the evidence highlighted |
+| Templates | final templates and drafts with their generation numbers; edit, draft from PDFs, revise and finalise; switches and a section's templates |
 | Results | a scoring's questions: the rank of the first passage holding the answer, the outcome, and the passages returned, those holding the answer marked |
-| Configure | templates and intents on or off, a section's templates, and groups of PDFs |
+| Configure | groups of PDFs, and the question types and word lists |
 | Agent calls | the latest calls, each with its prompt and output |
 | Compare | two scorings side by side, and scoring a results file against a golden set |
 
@@ -199,18 +200,24 @@ The model is recorded on every row but isn't part of its fingerprint, so switchi
 
 ## 10. Templates, groups and question types
 
+Runs use the templates in `templates/final/`. New ones start in `templates/drafts/`, which runs never use, and are finalised after review. [templates/README.md](templates/README.md) explains every field and which agent it steers.
+
 ```bash
-uv run bench templates list                                  # each template, its intents, and the sections it applies to
+uv run bench templates list                                  # each final template, its intents (on or off), the drafts, and each section's templates
+uv run bench templates draft breeding --doc Dairy-Farming    # an agent drafts templates/drafts/breeding.toml from those PDFs
+uv run bench templates save breeding my-breeding.toml        # check a TOML file and save it as the draft (- reads it from input)
+uv run bench templates finalise breeding                     # check the draft and move it to final/: runs use it
+uv run bench templates revise animal_care                    # copy a final template to drafts/ to change it; final/ stays in use
 uv run bench templates assign <section or pdf> animal_care   # override the orchestrator: names, 'none' or 'auto'
 uv run bench templates off animal_care symptoms              # switch a template, or one intent, on or off
 uv run bench templates coverage                              # data/coverage.md: which intents each section states and covers
 uv run bench group dairy Dairy-Farming,Handbook              # PDFs whose facts multi-hop questions may pair ('none' removes it)
-uv run bench check templates                                 # the template files and data/topics.json are valid
+uv run bench check templates                                 # the final templates and data/topics.json are valid
 ```
 
-These choices are saved in `data/topics.json`. A PDF in no group is paired only with itself.
+Switches, overrides and groups are saved in `data/topics.json`. A PDF in no group is paired only with itself. The UI's **Templates** tab does the same: it shows each template's generation numbers, edits a draft with its errors shown as you type, and drafts, revises and finalises templates.
 
-**To add a kind of document,** add a TOML file to `templates/` with the same fields as the others; `bench check templates` reports any mistake. **To add or change a question type,** edit `question_types.toml`; no code is needed. **Absent terms** for unanswerable questions come from the word lists in `vocab.toml`. Each change redoes only the rows it affects (see [§13](#13-re-runs-caching-and-fingerprints)).
+**Editing a final template redoes only the PDFs whose sections use it**, at the next `bench templates run`. The exception is its `description`, its intents' descriptions or its `signals`, which categorising reads for every PDF. **To add or change a question type,** edit `question_types.toml`; no code is needed. **Absent terms** for unanswerable questions come from the word lists in `vocab.toml`. Each change redoes only the rows it affects (see [§13](#13-re-runs-caching-and-fingerprints)).
 
 ## 11. Score a search system or chatbot
 

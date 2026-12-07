@@ -158,16 +158,16 @@ A question from a golden set. Its answer is copied from the quote, the quote is 
 
 ## Topic templates
 
-General questions cover every section evenly. **Templates** aim at what people actually ask about a kind of document. Each one in `templates/` lists *intents*, each with plain cue words, an answer shape for figures and example questions.
+General questions cover every section evenly. **Templates** aim at what people actually ask about a kind of document. Each one lists *intents*, each with plain cue words, an answer shape for figures, example questions and optional `guidance` that steers the agents.
 
 | Template | Intents |
 |---|---|
 | `animal_care` | symptoms, cause and spread, prevention, vaccination schedule, treatment and first aid |
 | `govt_scheme` | objective, eligibility, benefit, funding pattern, implementing agency |
 | `statistical_report` | value lookup, growth or change, share, per-unit productivity, ranking |
-| `feeding` (a draft, off) | ration by stage, mineral supplements, fodder conservation, green and dry fodder, water |
+| `feeding` (a draft, under review) | ration by stage, mineral supplements, fodder conservation, green and dry fodder, water |
 
-The orchestrator decides which templates each section answers, and you can override it or switch templates and intents off. Template questions are scored apart, per intent, so the general headline stays comparable. To add a kind of document, add a TOML file with the same fields.
+**Drafted, reviewed, finalised.** Runs use only the templates in `templates/final/`. A new template starts in `templates/drafts/`, written by you or drafted by an agent from PDFs (`bench templates draft`). It is reviewed and edited there (in the UI's Templates tab or any editor), then checked and moved to `final/` (`bench templates finalise`). Editing a final template redoes only the PDFs that use it. The orchestrator decides which templates each section answers; you can override it, or switch templates and intents off. [templates/README.md](templates/README.md) explains every field and which agent it steers.
 
 ## Scoring
 
@@ -232,7 +232,7 @@ bench/                  the pipeline, one flat package
   export.py             bench export, bench golden (golden sets), bench review (verdicts)
   ui.py                 bench ui (Streamlit)
 tests/                  offline tests: no LLM needed
-templates/              topic templates, one TOML file per kind of document
+templates/              topic templates: final/ (runs use these), drafts/ (under review), and a README on every field
 question_types.toml     question types: count, source, prompt and audit rules
 vocab.toml              word lists that absent terms come from
 .env.example            the settings to copy into .env

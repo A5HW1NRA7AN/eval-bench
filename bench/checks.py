@@ -18,7 +18,7 @@ from bench.orchestrator import material, question_fingerprint, question_units
 from bench.pdf import PAGES, read_jsonl
 from bench.questions import QUESTIONS, absent_terms, question_rows, vocab
 from bench.segments import INGEST, SEGMENTS
-from bench.templates import categorised, load_topics, pdf_rows, row_problems, templates
+from bench.templates import categorised, drafts, load_topics, pdf_rows, row_problems, templates
 from bench.templates import current_questions as current_template_questions
 from bench.templates import inputs as template_inputs
 from bench.verify import find, kept_fact_problem, question_problem, reason_group
@@ -140,17 +140,18 @@ def check_questions() -> list[Check]:
 
 
 def check_templates() -> list[Check]:
-    """Templates: every file in templates/ is valid, and the overrides in data/topics.json name known sections and templates."""
+    """Templates: every file in templates/final/ is valid, and the overrides in data/topics.json name known sections and templates."""
     try:
         tmpls = templates()
     except BenchError as exc:
-        return [("templates/ are valid", False, str(exc))]
+        return [("templates/final/ are valid", False, str(exc))]
     topics = load_topics()
     sections = {s["segment_id"] for s in read_jsonl(SEGMENTS, missing_ok=True)}
+    known = set(tmpls) | set(drafts())  # a switch may name a draft (e.g. one switched off while under review)
     bad = [f"{sid}: {names}" for sid, names in topics["sections"].items() if sid not in sections or set(names) - set(tmpls)]
-    bad += [key for key in topics["switches"] if key.split(".")[0] not in tmpls
-            or ("." in key and key.split(".", 1)[1] not in tmpls[key.split(".")[0]].intents)]
-    checks = [("templates/ are valid", True, ", ".join(f"{n} ({len(t.intents)} intents)" for n, t in tmpls.items()) or "no templates"),
+    bad += [key for key in topics["switches"] if key.split(".")[0] not in known
+            or ("." in key and key.split(".")[0] in tmpls and key.split(".", 1)[1] not in tmpls[key.split(".")[0]].intents)]
+    checks = [("templates/final/ are valid", True, ", ".join(f"{n} ({len(t.intents)} intents)" for n, t in tmpls.items()) or "no templates"),
               ("data/topics.json names known sections, templates and intents", not bad, ", ".join(bad[:3]) or
                f"{len(topics['sections'])} overrides, {len(topics['switches'])} switches")]
     if not SEGMENTS.exists():
@@ -161,7 +162,8 @@ def check_templates() -> list[Check]:
     for s in read_jsonl(SEGMENTS, missing_ok=True):
         if s["use_for_questions"]:
             pdfs[s["file_name"]].append(s)
-    stale = [n for n, segs in pdfs.items() if n not in rows or rows[n]["fingerprint"] != template_fingerprint(segs, tmpls, topics, kinds)]
+    stale = [n for n, segs in pdfs.items()
+             if n not in rows or rows[n]["fingerprint"] != template_fingerprint(segs, tmpls, topics, kinds, rows[n]["sections"])]
     stale += [n for n in rows if n not in pdfs]  # rows of PDFs that are gone
     failed = {n: len(r["failed_calls"]) for n, r in rows.items() if r["failed_calls"]}
     failing = [p for n, r in rows.items() if n in pdfs

@@ -1,4 +1,4 @@
-"""Topic templates: what users ask about one kind of document (templates/<name>.toml), which sections each
+"""Topic templates: what users ask about one kind of document (templates/final/<name>.toml), which sections each
 template applies to, and the audit of the facts and questions written for them.
 
 A template lists intents (e.g. symptoms, vaccination schedule), each with cue words and, for figure intents,
@@ -13,6 +13,11 @@ the headings of its pages and up to CUE_BEFORE characters before it), a figure i
 subject named in or up to SUBJECT_BEFORE characters before the quote, its headings or the document title.
 A template question must pass its style's rules and name its subject. The template and general tracks never
 consult each other: a golden set holds one track.
+
+A template's life: drafted (by the agent from PDFs, `bench templates draft`, or by you) and edited in templates/drafts/,
+which runs never use; checked and moved to templates/final/ (`bench templates finalise`); changed again through
+`bench templates revise`, which copies it back to drafts/ while the final one stays in use. templates/README.md says
+which agent each field steers.
 """
 
 from __future__ import annotations
@@ -38,7 +43,8 @@ from bench.verify import (
     question_problem,
 )
 
-TEMPLATES_DIR = ROOT / "templates"
+TEMPLATES_DIR = ROOT / "templates" / "final"  # reviewed templates: the only ones runs use
+DRAFTS_DIR = ROOT / "templates" / "drafts"  # drafted by the agent or by you, under review: never used by runs
 TOPICS = DATA_DIR / "topics.json"
 COVERAGE = DATA_DIR / "coverage.md"
 ROWS = DATA_DIR / "templates.jsonl"
@@ -57,6 +63,7 @@ class Intent(BaseModel):
     cues: list[str] = Field(min_length=1)
     shape: list[str] = []  # figure intents: the quote must hold an answer of one of these shapes
     examples: list[str] = Field(min_length=1)
+    guidance: str = ""  # what to look for or skip, for this intent: sent to the readers, the plan and the extractor
 
     @model_validator(mode="after")
     def _shapes(self) -> Intent:
@@ -76,6 +83,7 @@ class Template(BaseModel):
     min_density: float = 6.0  # signal words per 1,000 words for the density rule
     min_numbers_per_word: float = 0.0
     styles: dict[str, int] = {"direct": 1, "paraphrased": 1}  # question types (question_types.toml) and questions per fact
+    guidance: str = ""  # what to look for or skip in this kind of document: sent to the readers, the plan, the extractor and the writers
     intents: dict[str, Intent] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -86,18 +94,96 @@ class Template(BaseModel):
         return self
 
 
-def templates(folder: Path = TEMPLATES_DIR) -> dict[str, Template]:
-    """Every template in templates/, checked strictly: an unknown key, shape or kind is an error."""
-    found = {}
-    for path in sorted(folder.glob("*.toml")):
-        try:
-            found[path.stem] = Template.model_validate(tomllib.loads(path.read_text()))
-        except tomllib.TOMLDecodeError as exc:
-            raise BenchError(f"templates/{path.name}: {exc}") from exc
-        except ValidationError as exc:
-            problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'template'}: {e['msg']}" for e in exc.errors())
-            raise BenchError(f"templates/{path.name}: {problems}") from exc
-    return found
+def templates(folder: Path | None = None) -> dict[str, Template]:
+    """Every template in templates/final/ (or another folder), checked strictly: an unknown key, shape or kind is an error."""
+    return {path.stem: parse(path.read_text(), _label(path)) for path in sorted((folder or TEMPLATES_DIR).glob("*.toml"))}
+
+
+def drafts() -> list[str]:
+    """The names of the templates in templates/drafts/."""
+    return sorted(p.stem for p in DRAFTS_DIR.glob("*.toml"))
+
+
+def _label(path: Path) -> str:
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else path.name
+
+
+def parse(text: str, label: str = "template") -> Template:
+    """A template from its TOML text, checked strictly; a mistake is one BenchError naming the field."""
+    try:
+        return Template.model_validate(tomllib.loads(text))
+    except tomllib.TOMLDecodeError as exc:
+        raise BenchError(f"{label}: {exc}") from exc
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'template'}: {e['msg']}" for e in exc.errors())
+        raise BenchError(f"{label}: {problems}") from exc
+
+
+NAME = re.compile(r"[a-z][a-z0-9_]*$")  # a template's (and an intent's) name: its file name and its key in rows
+
+
+def to_toml(template: dict[str, Any], header: str = "") -> str:
+    """A template as TOML: a comment header, the top-level fields, then one [intents.<name>] table each. Strings are
+    written as JSON strings, which TOML reads the same."""
+    def value(v: Any) -> str:
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (int, float)):
+            return repr(v)
+        if isinstance(v, list):
+            return "[" + ", ".join(value(x) for x in v) + "]"
+        if isinstance(v, dict):
+            return "{ " + ", ".join(f"{k} = {value(x)}" for k, x in v.items()) + " }"
+        return json.dumps(str(v), ensure_ascii=False)
+
+    lines = [f"# {line}".rstrip() for line in header.splitlines()]
+    lines += [f"{k} = {value(v)}" for k, v in template.items() if k != "intents"]
+    for name, intent in template.get("intents", {}).items():
+        lines += ["", f"[intents.{name}]", *(f"{k} = {value(v)}" for k, v in intent.items())]
+    return "\n".join(lines) + "\n"
+
+
+def checked(name: str, text: str) -> Template:
+    """A template ready to save: a valid name, valid TOML and fields, and styles that are question types."""
+    if not NAME.match(name):
+        raise BenchError(f"{name!r}: a template's name is lower-case letters, digits and _, starting with a letter")
+    template = parse(text, name)
+    if bad := [i for i in template.intents if not NAME.match(i)]:
+        raise BenchError(f"{name}: intent names are lower-case letters, digits and _: {', '.join(bad)}")
+    styles({name: template})  # every style is a question type written from facts
+    return template
+
+
+def save_draft(name: str, text: str) -> Path:
+    """Save a draft (templates/drafts/<name>.toml) after checking it; your text and comments are kept as given."""
+    checked(name, text)
+    path = DRAFTS_DIR / f"{name}.toml"
+    write_text(path, text)
+    return path
+
+
+def revise(name: str) -> Path:
+    """Copy a final template into drafts/ to change it; the final one stays in use until the draft is finalised."""
+    final, draft = TEMPLATES_DIR / f"{name}.toml", DRAFTS_DIR / f"{name}.toml"
+    if not final.exists():
+        raise BenchError(f"no final template named {name} (templates/final/)")
+    if draft.exists():
+        raise BenchError(f"templates/drafts/{name}.toml already exists: edit it, or delete it first")
+    write_text(draft, final.read_text())
+    return draft
+
+
+def finalise(name: str) -> Path:
+    """Move a checked draft into templates/final/, where runs use it; a final template of that name is replaced."""
+    draft = DRAFTS_DIR / f"{name}.toml"
+    if not draft.exists():
+        raise BenchError(f"no draft named {name} (templates/drafts/)")
+    text = draft.read_text()
+    checked(name, text)
+    path = TEMPLATES_DIR / f"{name}.toml"
+    write_text(path, text)
+    draft.unlink()
+    return path
 
 
 def cue_pattern(cues: list[str]) -> re.Pattern[str]:

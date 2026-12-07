@@ -1,0 +1,45 @@
+# Drafted by an agent from 437851740-Dairy-Farming.pdf on 2026-12-07.
+# Review every intent, cue and example, then: bench templates finalise breeding
+description = "A guide or manual on the selection, breeding, and genetic improvement of dairy livestock."
+subject = "the dairy breed or livestock species, e.g. Murrah buffalo"
+signals = ["breed", "lactation", "crossbreeding", "genetic", "inheritance", "progeny", "sire", "germplasm", "grading up", "selection"]
+guidance = "Focus on breed characteristics, breeding strategies, and genetic performance. Skip general housing or health management unless it directly relates to breeding success."
+
+[intents.breed_characteristics]
+kind = "explanation"
+description = "The physical traits, origin, and general characteristics of a specific breed."
+cues = ["colour", "origin", "native", "habitat", "characteristic", "built"]
+examples = ["What are the physical characteristics of {subject}?", "Where is the native home tract of {subject}?"]
+
+[intents.production_performance]
+kind = "figure"
+description = "The average or range of milk yield and milk composition for a breed."
+cues = ["yield", "production", "fat", "SNF", "lactation"]
+shape = ["quantity", "percent", "rate"]
+examples = ["What is the average milk yield of {subject} per lactation?", "What is the average fat content in the milk of {subject}?"]
+
+[intents.reproductive_metrics]
+kind = "figure"
+description = "Key reproductive values such as age at first calving or calving interval."
+cues = ["first calving", "calving interval", "service period", "dry period"]
+shape = ["age", "interval"]
+examples = ["What is the average age at first calving for {subject}?", "What is the typical calving interval for {subject}?"]
+
+[intents.breeding_strategy]
+kind = "explanation"
+description = "The recommended method for improving the genetic quality of a population."
+cues = ["strategy", "grading up", "selective breeding", "crossbreeding", "inheritance"]
+examples = ["How should I improve the genetic quality of non-descript {subject}?", "What is the recommended breeding policy for crossbred {subject}?"]
+
+[intents.crossbreeding_composition]
+kind = "figure"
+description = "The specific percentage of exotic or indigenous inheritance in a crossbred strain."
+cues = ["inheritance", "cross", "percentage", "exotic"]
+shape = ["percent"]
+examples = ["What is the percentage of exotic inheritance in {subject}?", "What is the recommended level of exotic inheritance for {subject} in semi-intensive systems?"]
+
+[intents.selection_criteria]
+kind = "explanation"
+description = "The standards or traits used to select superior breeding animals."
+cues = ["select", "criteria", "pedigree", "progeny test", "merit"]
+examples = ["What criteria should be used to select a breeding bull for {subject}?", "How are elite cows selected for {subject} breeding?"]
