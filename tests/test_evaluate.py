@@ -1,119 +1,111 @@
+import json
+
 import pytest
 
+from bench import evaluate
 from bench.config import BenchError
-from bench.evaluate import check_evidence, gold_chunks, score
-from bench.testbed import CHUNK_CHARS, chunk
+from bench.evaluate import HELD_OUT, OUTCOMES, answer_right, declined, holds, spans_of, split_of, words_of
+from bench.pdf import write_jsonl
+from bench.verify import uid
 
-SENT = "Feed the cow well and keep her shed clean and dry. "  # 51 chars
-
-
-def test_chunks_cover_the_text_exactly_and_prefer_paragraph_breaks():
-    text = ("Para one. " * 40 + "\n\n") * 6 + SENT * 50
-    spans = chunk(text)
-    assert "".join(text[s:e] for s, e in spans) == text
-    assert all(e - s <= CHUNK_CHARS for s, e in spans)
-    assert text[: spans[0][1]].endswith("\n\n")
+QUOTE = "Give the calf colostrum within two hours of birth so it gets antibodies early."
 
 
-def test_gold_chunks_are_the_ones_holding_each_quote():
-    chunks = {"seg-01": [{"chunk_id": "seg-01:c001", "start": 0, "end": 100}, {"chunk_id": "seg-01:c002", "start": 100, "end": 200}],
-              "seg-02": [{"chunk_id": "seg-02:c001", "start": 0, "end": 100}]}
-    evidence = [{"segment_id": "seg-01", "start": 10, "end": 50}, {"segment_id": "seg-01", "start": 90, "end": 120},
-                {"segment_id": "seg-02", "start": 10, "end": 50}]
-    gold = gold_chunks({"evidence": evidence}, chunks)
-    # a quote across a boundary has two gold chunks; a fact from another section has that section's chunk
-    assert gold == [{"seg-01:c001"}, {"seg-01:c001", "seg-01:c002"}, {"seg-02:c001"}]
-
-
-def test_stale_evidence_stops_the_evaluation():
-    q = {"question_id": "seg-01:q01", "evidence": [{"segment_id": "seg-01", "quote": "keep her shed clean", "start": 22, "end": 41}]}
-    check_evidence(q, {"seg-01": SENT})  # the quote is still where it was verified
-    with pytest.raises(BenchError):
-        check_evidence(q, {"seg-01": "Segment text changed. " + SENT})
-
-
-def test_scores():
-    gold = [{"a"}, {"b"}]
-    hit = score(["x", "a", "y", "b"], gold)
-    assert hit["first_rank"] == 2 and hit["rr"] == 0.5 and hit["hit@1"] == 0.0 and hit["hit@3"] == 1.0
-    assert hit["all_facts@10"] == 1.0
-    miss = score(["x", "y"], gold)
-    assert miss["first_rank"] is None and miss["rr"] == 0.0 and miss["hit@10"] == 0.0 and miss["all_facts@10"] == 0.0
-
-
-def test_keyword_search_and_rank_fusion():
-    from bench.testbed import RRF_K, Keyword, fuse
-    chunks = [{"chunk_id": "a", "text": "Give the calf colostrum within two hours of birth."},
-              {"chunk_id": "b", "text": "Sheds should be cleaned every day and the floor kept dry."},
-              {"chunk_id": "c", "text": "Milk production was 247.87 million tonnes in 2024-25."}]
-    keyword = Keyword(chunks)
-    assert [cid for cid, _ in keyword.search("When should a calf get colostrum?", 3)] == ["a", "b"]  # b shares "should"
-    assert keyword.search("milk 247.87", 3)[0][0] == "c" and keyword.search("tractor", 3) == []
-    fused = fuse([("a", 0.9), ("b", 0.8)], [("b", 7.0), ("c", 3.0)], k=3)
-    assert [cid for cid, _ in fused] == ["b", "a", "c"] and fused[0][1] == 1 / (RRF_K + 2) + 1 / (RRF_K + 1)
-
-
-def test_lenient_gold_adds_the_same_fact_stated_elsewhere():
-    from bench.evaluate import lenient_gold
-    chunks = [{"chunk_id": "a:c1", "text": "Give the calf colostrum within two hours of birth."},
-              {"chunk_id": "b:c1", "text": "Feed colostrum within two hours of birth, as every manual says."},
-              {"chunk_id": "b:c2", "text": "Calves are born in spring."}]
-    q = {"answer": "within two hours of birth", "evidence": [{"quote": "Give the calf colostrum within two hours of birth."}]}
-    assert lenient_gold(q, [{"a:c1"}], chunks) == [{"a:c1", "b:c1"}]  # a 5-word answer span stated elsewhere
-    assert lenient_gold({**q, "answer": "two hours"}, [{"a:c1"}], chunks) == [{"a:c1"}]  # too short to count elsewhere
-
-
-def test_the_split_holds_out_whole_sections_and_holds_matches_another_systems_text():
-    from bench.evaluate import HELD_OUT, holds, split_of
-    from bench.verify import uid
+def test_the_split_holds_out_whole_sections():
     held = [f"book-{n:02d}" for n in range(200) if int(uid(f"book-{n:02d}")[:8], 16) % HELD_OUT == 0]
     assert 0.1 < len(held) / 200 < 0.3
     dev = next(f"book-{n:02d}" for n in range(200) if f"book-{n:02d}" not in held)
     one = {"question_id": f"{held[0]}:q01", "evidence": [{"segment_id": held[0]}]}
     hop = {"question_id": f"{dev}:h01", "evidence": [{"segment_id": dev}, {"segment_id": held[0]}]}  # touches a held-out section
     assert split_of(one) == split_of(hop) == "held-out" and split_of({"question_id": f"{dev}:q01", "evidence": []}) == "dev"
+
+
+def test_holds_matches_another_systems_text_word_for_word():
     quote = "Aflatoxin M1 in milk should not exceed 0.5 micrograms per kilogram according to the FSSAI regulation of 2011"
     assert holds("... AFLATOXIN M1 in milk should not exceed 0.5 micrograms per kilogram ...", quote)  # a run of 10 words, any case
     assert holds("micrograms per kilogram, according to the FSSAI regulation of 2011.", quote[quote.index("0.5"):])  # the last 10 words
     assert holds("Gujarat 12.3 14.5 2023", "Gujarat | 12.3 | 14.5 | 2023") and not holds("Aflatoxin M1 is found in milk.", quote)
 
 
-def test_bench_score_counts_a_skipped_question_as_a_miss_and_needs_the_answer(isolated):
-    from bench import evaluate, questions
-    from bench.pdf import write_jsonl
-    quote = "Give the calf colostrum within two hours of birth so it gets antibodies early."
-    q = {"uid": "u1", "question_id": "book-01:q01", "type": "direct", "answer": "within two hours of birth",
-         "evidence": [{"segment_id": "book-01", "quote": quote}]}
-    other = {**q, "uid": "u2", "question_id": "book-01:q02", "answer": "antibodies"}
-    absent = {**q, "uid": "u3", "question_id": "book-01:q03", "evidence": [], "answer": ""}
-    write_jsonl(questions.QUESTIONS, [{"group": "book.pdf", "pdfs": ["book.pdf"], "version": questions.QUESTIONS_VERSION,
-                                       "questions": [q, other, absent], "rejected": []}])
-    path = isolated / "system.jsonl"
-    write_jsonl(path, [{"uid": "u1", "passages": ["Nothing here.", quote.upper()]}, {"uid": "nope", "passages": []}])
-    text = evaluate.score_external(path)
-    assert "1 of 2 answerable questions have a line" in text and "1 unanswerable" in text and "1 lines with an unknown uid" in text
-    assert "| all | 2 | 0.00 | 0.50 | 0.50 | 0.50 | 0.25 |" in text  # u1 found at rank 2; u2 has no line: a miss
-    write_jsonl(path, [{"uid": "u1", "passages": [quote.replace("within two hours of birth", "soon")]}])
-    assert "| all | 2 | 0.00 | 0.00 |" in evaluate.score_external(path)  # the quote's words, but not the answer
+def test_numbers_match_whatever_their_separators_and_units():
+    assert words_of("1,500 kg and 1,50,000 litres") == words_of("1500 kg and 150000 litres")
+    assert words_of("Give 10kg daily") == words_of("give 10 kg daily") and words_of("247.87") == " 247.87 "
+    assert words_of("3,4 days") == " 3 4 days "  # a single digit after the comma is a list, not thousands
+
+
+def test_answers_are_right_only_with_every_span_and_declines_are_found():
+    spans = spans_of("6 Kg dry; 15-20 Kg green fodder")
+    assert answer_right("Feed 6 kg dry and 15-20 kg green fodder a day.", spans)
+    assert not answer_right("Feed 6 kg dry fodder.", spans) and not answer_right("six kg dry; 15-20 kg green fodder", spans)  # a lower bound
+    assert declined("Sorry, I don’t know.", "I don't know") and declined("Not in the documents", "I don't know|not in the documents")
+    assert not declined("Feed colostrum early.", "I don't know") and not declined("anything", "")
+
+
+def _golden(tmp_path, questions):
+    path = tmp_path / "golden-qa_general_1pdfs_2026-12-07_abc.json"
+    path.write_text(json.dumps({"golden": {"id": "abc", "name": path.stem, "track": "general", "templates": None, "question_set": "qs"},
+                                "facts": [], "questions": questions}))
+    return path
+
+
+def _q(u, answer="within two hours of birth", evidence=True, **extra):
+    return {"uid": u, "question_id": f"book-01:{u}", "type": "direct", "split": "dev", "question": f"question {u}", "answer": answer,
+            "answerable": evidence, "evidence": [{"pdf": "book.pdf", "segment_id": "book-01", "quote": QUOTE}] if evidence else [], **extra}
+
+
+def test_bench_score_reads_passages_answers_and_used_ranks(isolated):
+    golden = _golden(isolated, [_q("u1"), _q("u2", answer="antibodies"), _q("u3"), _q("u4"), _q("u5"), _q("u6", evidence=False, answer=None)])
+    results = isolated / "bot.jsonl"
+    write_jsonl(results, [
+        {"uid": "u1", "passages": [{"text": "Nothing here.", "score": 0.9}, {"text": QUOTE.upper(), "score": 0.8}],
+         "answer": "Within two hours of birth.", "used": [2]},                          # right, from the passage holding it
+        {"uid": "u2", "passages": [QUOTE], "answer": "Antibodies.", "used": [5]},      # plain text; used rank out of range: dropped
+        {"uid": "u3", "passages": [QUOTE.replace("within two hours of birth", "soon")], "answer": "within two hours of birth"},
+        {"uid": "u4", "passages": [QUOTE], "answer": "after a day", "used": [1]},      # wrong, though the passage was returned
+        {"uid": "u6", "passages": ["Moringa seeds."], "answer": "I don't know"},
+        {"uid": "stray", "passages": []}])                                              # u5 has no line: a miss
+    folder = evaluate.score_results(results, golden, "bot", "I don't know")
+    rows = {r["uid"]: r for r in (json.loads(x) for x in (folder / "results.jsonl").read_text().splitlines())}
+    assert rows["u1"]["first_rank"] == 2 and rows["u1"]["outcome"] == OUTCOMES[0] and rows["u1"]["passages"][1]["used"]
+    assert rows["u2"]["first_rank"] == 1 and rows["u2"]["used"] == [] and rows["u2"]["outcome"] == OUTCOMES[1]  # right, used none
+    assert rows["u3"]["first_rank"] is None and rows["u3"]["outcome"] == OUTCOMES[1]  # the quote's words, but not the answer
+    assert rows["u4"]["outcome"] == OUTCOMES[2] and not rows["u5"]["has_line"] and rows["u5"]["hit@10"] == 0.0
+    assert rows["u6"]["declined"] and "outcome" not in rows["u6"]
+    report = (folder / "report.md").read_text()
+    assert "4 of 5 answerable questions have a line" in report and "1 lines with a uid not in the golden set" in report
+    assert "| all | 5 | 0.40 | 0.60 | 0.60 | 0.60 | 0.50 |" in report and "1 of 1 were declined" in report
+    manifest = json.loads((folder / "manifest.json").read_text())
+    assert manifest["golden"]["id"] == "abc" and manifest["scoring"]["rule"] == "containment" and folder.name in evaluate.scored_runs()
+
+
+def test_bench_score_refuses_repeated_or_unknown_lines(isolated):
+    golden = _golden(isolated, [_q("u1")])
+    results = isolated / "twice.jsonl"
+    write_jsonl(results, [{"uid": "u1", "passages": []}, {"uid": "u1", "passages": []}])
+    with pytest.raises(BenchError, match="more than once"):
+        evaluate.score_results(results, golden)
+    write_jsonl(results, [{"uid": "other", "passages": []}])
+    with pytest.raises(BenchError, match="no line matches"):
+        evaluate.score_results(results, golden)
+    with pytest.raises(BenchError, match="not a golden set"):
+        evaluate.score_results(results, results)
 
 
 def test_compare_matches_runs_by_content_id_keeps_sets_apart_and_tests_the_change(isolated):
-    import json
-
-    from bench import evaluate
-    from bench.pdf import write_jsonl
     def row(u, hit, **extra):
         return {"uid": u, "question_id": f"s:{u}", "type": "direct", "question": u, "answerable": True, "hit@1": hit, "hit@10": hit, "rr": hit, **extra}
-    for name, hits in (("20261101-old", (1.0, 0.0)), ("20261102-new", (1.0, 1.0))):
+    for name, hits, manifest in (("20261101-old", (1.0, 0.0), {"test_set": "old"}),
+                                 ("20261102-new", (1.0, 1.0), {"golden": {"id": "new"}, "scoring": {"rule": "containment"}})):
         (evaluate.RUNS / name).mkdir(parents=True)
-        (evaluate.RUNS / name / "manifest.json").write_text(json.dumps({"test_set": name}))
+        (evaluate.RUNS / name / "manifest.json").write_text(json.dumps(manifest))
         write_jsonl(evaluate.RUNS / name / "results.jsonl", [row("u1", hits[0]), row("u2", hits[1]), row(f"only-{name}", 1.0),
                                                              row("t1", 1.0, template="animal_care")])
     (evaluate.RUNS / "hand-named").mkdir()
     write_jsonl(evaluate.RUNS / "hand-named" / "results.jsonl", [])
     text = evaluate.compare("20261101-old", "20261102-new")
+    assert "scored by chunk position (bench evaluate, before 2026-12)" in text and "scored by containment" in text
     assert "answerable questions in both: 3; only in 20261101-old: 1; only in 20261102-new: 1" in text
-    assert "| general | all | 2 | hit@10 | 0.50 | 1.00 | 0.50 | 1.000 |" in text and "| template | all | 1 | hit@1 |" in text
+    assert "| general | all | 2 | hit@10 | 0.50 | 1.00 | 0.50 | 1.000 |" in text and "| templates | all | 1 | hit@1 |" in text
     assert "## Found in the top 10 by 20261102-new only: 1\n\n- s:u2 (general direct)" in text
-    assert evaluate.runs() == ["20261101-old", "20261102-new"]  # a folder without a manifest isn't a kept run
+    assert evaluate.runs() == ["20261101-old", "20261102-new"] and evaluate.scored_runs() == ["20261102-new"]
     assert evaluate.mcnemar([0.0] * 10, [1.0] * 10) < 0.01 and evaluate.mcnemar([1.0, 0.0], [0.0, 1.0]) == 1.0

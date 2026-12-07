@@ -75,11 +75,10 @@ def test_agent_calls_are_traced_and_the_workbook_has_every_sheet(tmp_path, monke
     paths = _data(tmp_path, monkeypatch, fact_start=TEXT.index("colostrum"))
     for name in ("SEGMENTS", "FACTS", "PAGES"):
         monkeypatch.setattr(export, name, paths[name])
-    for name, path in {"RESULTS": "r.jsonl", "CHUNKS": "c.jsonl", "WORKBOOK": "bench.xlsx"}.items():
-        monkeypatch.setattr(export, name, tmp_path / path)
+    monkeypatch.setattr(export, "WORKBOOK", tmp_path / "bench.xlsx")
     monkeypatch.setattr(export, "TRACE", llm.TRACE)
     book = load_workbook(export.run_export())
-    assert book.sheetnames == ["Overview", "Segments", "Facts", "Checks", "Agent calls"]  # no questions or results yet
+    assert book.sheetnames == ["Overview", "Segments", "Facts", "Checks", "Agent calls"]  # no questions yet
     row = {head.value: cell.value for head, cell in zip(book["Facts"][1], book["Facts"][2])}
     assert row["fact_id"] == "book-01:f01" and row["claim"] == "Calves need colostrum early."
 

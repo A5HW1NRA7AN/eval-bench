@@ -17,10 +17,11 @@ def _python(code: str, workspace: str | None = None) -> list[str]:
     return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout.splitlines()
 
 
-def test_a_workspace_has_its_own_folders_and_collection_and_none_changes_nothing():
-    probe = "from bench import config, testbed; print(config.PDF_DIR); print(config.DATA_DIR); print(testbed.COLLECTION)"
-    assert _python(probe) == [str(config.ROOT / "pdfs"), str(config.ROOT / "data"), "bench_docs"]
-    assert _python(probe, "demo") == [str(config.ROOT / "workspaces/demo/pdfs"), str(config.ROOT / "workspaces/demo/data"), "bench_docs_demo"]
+def test_a_workspace_has_its_own_folders_and_none_changes_nothing():
+    probe = "from bench import config, export; print(config.PDF_DIR); print(config.DATA_DIR); print(export.GOLDEN)"
+    assert _python(probe) == [str(config.ROOT / "pdfs"), str(config.ROOT / "data"), str(config.ROOT / "data/golden")]
+    assert _python(probe, "demo") == [str(config.ROOT / "workspaces/demo/pdfs"), str(config.ROOT / "workspaces/demo/data"),
+                                      str(config.ROOT / "workspaces/demo/data/golden")]
 
 
 def test_switching_workspace_in_the_ui_points_every_module_at_it():

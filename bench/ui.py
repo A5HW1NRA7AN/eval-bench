@@ -23,7 +23,7 @@ import bench
 from bench import config
 
 STAGES = {"1 Segment": ["segment"], "2 Facts": ["facts"], "3 Questions": ["questions"], "Template questions": ["templates", "run"],
-          "4 Index": ["index"], "5 Evaluate": ["evaluate"], "Run general track": ["run", "--track", "general"],
+          "Run general track": ["run", "--track", "general"],
           "Run templates track": ["run", "--track", "templates"], "Run both tracks": ["run"], "Export workbook": ["export"],
           "Template coverage": ["templates", "coverage"]}
 TAKES_DOC = {"facts", "questions", "templates run"}  # commands with --doc
@@ -136,13 +136,15 @@ def tail_rows(path: Path, n: int) -> list[dict[str, Any]]:
 
 def endpoint_up() -> bool:
     """Whether the self-hosted 31B (GEMMA_URL in .env) answers now; it is down at night. The key is never shown."""
-    import httpx
+    from urllib.request import Request, urlopen
+
     from dotenv import dotenv_values
     found = dotenv_values(config.ROOT / ".env")
     url, key = os.environ.get("GEMMA_URL") or found.get("GEMMA_URL"), os.environ.get("GEMMA_API_KEY") or found.get("GEMMA_API_KEY")
     try:
-        return bool(url) and httpx.get(url.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}, timeout=3).status_code == 200
-    except httpx.HTTPError:
+        with urlopen(Request(url.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"}), timeout=3) as reply:
+            return reply.status == 200
+    except (OSError, ValueError, AttributeError):  # down, refused, a bad URL, or none set
         return False
 
 
@@ -190,8 +192,8 @@ def main() -> None:
     def rows(path: Path) -> list[dict[str, Any]]:
         return rows_at(str(path), path.stat().st_mtime if path.exists() else 0.0)
 
-    tabs = st.tabs(["Overview", "Pipeline", "PDFs", "Explore", "Results", "Search", "Configure", "Agent calls", "Compare"])
-    for tab, page in zip(tabs, (overview, pipeline, pdfs, explore, results, search, configure, agent_calls, compare)):
+    tabs = st.tabs(["Overview", "Pipeline", "PDFs", "Explore", "Results", "Configure", "Agent calls", "Compare"])
+    for tab, page in zip(tabs, (overview, pipeline, pdfs, explore, results, configure, agent_calls, compare)):
         with tab:
             page(st, rows, running=running, provider=provider)
 
@@ -199,7 +201,7 @@ def main() -> None:
 def overview(st: Any, rows: Any, **_: Any) -> None:
     import pandas as pd
 
-    from bench import checks, evaluate, facts, questions, segments, templates, testbed
+    from bench import checks, evaluate, export, facts, questions, segments, templates
     segs = rows(segments.SEGMENTS)
     cols = st.columns(6)
     cols[0].metric("PDFs", len(list(config.PDF_DIR.glob("*.pdf"))))
@@ -207,18 +209,19 @@ def overview(st: Any, rows: Any, **_: Any) -> None:
     cols[2].metric("Facts", sum(len(r["facts"]) for r in rows(facts.FACTS)))
     cols[3].metric("General questions", sum(len(r["questions"]) for r in questions.question_rows()))
     cols[4].metric("Template questions", sum(len(r["questions"]) for r in templates.pdf_rows()))
-    cols[5].metric("Chunks", len(rows(testbed.CHUNKS)))
+    cols[5].metric("Golden sets", len(list(export.GOLDEN.glob("golden-qa_*.json"))))
     if st.button("Run all checks"):
         st.dataframe(pd.DataFrame([{"stage": s, "ok": "✓" if ok else "✗", "check": n, "detail": d}
                                    for s, cs in checks.all_checks().items() for n, ok, d in cs]), hide_index=True, width="stretch")
-    if evaluate.REPORT.exists():
-        st.markdown(evaluate.REPORT.read_text())
+    if scored := evaluate.scored_runs():
+        st.caption(f"The latest scoring: {scored[-1]}")
+        st.markdown((evaluate.RUNS / scored[-1] / "report.md").read_text())
     else:
-        st.info("No report yet: run the pipeline (Pipeline tab).")
+        st.info("No scoring yet: write a golden set (Pipeline tab), then score a system's results against it (Compare tab).")
 
 
 def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -> None:
-    from bench import evaluate, export
+    from bench import export
     st.write("Each button runs the `bench` command in the background, under the data lock: one writing command at a time.")
     doc = st.text_input("Only PDFs whose file name contains (facts, questions, template questions)")
     force = st.checkbox("Force: redo rows that are already current (questions and template questions)")
@@ -256,12 +259,10 @@ def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -
         a.caption(path.name)
         b.download_button("Download", path.read_bytes(), file_name=path.name, key=f"dl-{path.name}")
     st.subheader("Downloads")
-    cols = st.columns(2)
-    for col, path, label in ((cols[0], export.WORKBOOK, "Workbook (.xlsx)"), (cols[1], evaluate.REPORT, "Report (.md)")):
-        if path.exists():
-            col.download_button(label, path.read_bytes(), file_name=path.name)
-        else:
-            col.caption(f"{label}: not made yet")
+    if export.WORKBOOK.exists():
+        st.download_button("Workbook (.xlsx)", export.WORKBOOK.read_bytes(), file_name=export.WORKBOOK.name)
+    else:
+        st.caption("Workbook: not made yet")
 
 
 def pdfs(st: Any, rows: Any, running: str | None, **_: Any) -> None:
@@ -334,52 +335,37 @@ def explore(st: Any, rows: Any, **_: Any) -> None:
 def results(st: Any, rows: Any, **_: Any) -> None:
     import pandas as pd
 
-    from bench import evaluate, testbed
-    found = rows(evaluate.RESULTS)
-    if not found:
-        st.info("No results yet: run 5 Evaluate.")
+    from bench import evaluate
+    scored = list(reversed(evaluate.scored_runs()))
+    if not scored:
+        st.info("No scoring yet: score a system's results against a golden set (Compare tab, or `bench score`).")
         return
+    run = st.selectbox("Scoring", scored)
+    found = rows(evaluate.RUNS / run / "results.jsonl")
     kinds = sorted({r["type"] for r in found})
-    cols = st.columns(4)
+    cols = st.columns(3)
     kind = cols[0].multiselect("Types", kinds, default=kinds)
-    misses = cols[1].checkbox("Misses only (not in the top 10)")
-    sets = cols[2].radio("Set", ["general", "template", "both"], horizontal=True)
-    split = cols[3].radio("Split", ["both", "dev", "held-out"], horizontal=True)
-    shown = [r for r in found if r["type"] in kind and (not misses or (r.get("answerable", True) and not r.get("hit@10")))
-             and (sets == "both" or evaluate.set_of(r) == sets) and split in ("both", r.get("split"))]
-    pick = st.dataframe(pd.DataFrame([{"id": r["question_id"], "type": r["type"], "split": r.get("split"), "question": r["question"],
-                                       "first rank": r.get("first_rank"), **{f"hit@{k}": r.get(f"hit@{k}") for k in evaluate.KS}} for r in shown]),
+    misses = cols[1].checkbox("Misses only (no passage holding the answer in the top 10)")
+    split = cols[2].radio("Split", ["both", "dev", "held-out"], horizontal=True)
+    shown = [r for r in found if r["type"] in kind and (not misses or (r["answerable"] and not r["hit@10"])) and split in ("both", r["split"])]
+    pick = st.dataframe(pd.DataFrame([{"id": r["question_id"], "type": r["type"], "split": r["split"], "question": r["question"],
+                                       "first rank": r.get("first_rank"), **{f"hit@{k}": r.get(f"hit@{k}") for k in evaluate.KS},
+                                       **({"outcome": r.get("outcome") or ("declined" if r.get("declined") else "answered" if "declined" in r else "")}
+                                          if any("answer" in x for x in found) else {})} for r in shown]),
                         hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row")
     if pick.selection.rows:
         r = shown[pick.selection.rows[0]]
-        chunks = {c["chunk_id"]: c for c in rows(testbed.CHUNKS)}
-        st.markdown("**Expected (evidence)**")
-        for quote in r["expected"] or ["(none: the library can't answer this)"]:
+        st.markdown("**Golden answer:** " + (r.get("golden_answer") or "(none: the library can't answer this)"))
+        for quote in r["expected"]:
             st.info(quote)
-        st.markdown("**What the search returned**")
-        for n, (cid, score) in enumerate(r["ranked"][:5], start=1):
-            c = chunks.get(cid, {})
-            st.write(f"{n}. `{score:.3f}` {c.get('file_name', cid)} p{c.get('pages', ['?'])[0]}: {' '.join(c.get('text', '').split())[:400]}")
-
-
-def search(st: Any, rows: Any, **_: Any) -> None:
-    from bench import testbed
-    query = st.text_input("Search the test bed now")
-    k = st.slider("Results", 1, 20, 5)
-    if not query:
-        return
-    try:
-        chunks = {c["chunk_id"]: c for c in rows(testbed.CHUNKS)}
-        vector_hits = testbed.search(testbed.qdrant(), testbed.embed([query])[0], k)
-        word_hits = testbed.Keyword(list(chunks.values())).search(query, k)
-    except Exception as exc:  # noqa: BLE001 - no index yet, or Qdrant/Ollama not running: shown, not raised
-        st.error(f"{type(exc).__name__}: {exc}")
-        return
-    for col, label, hits in zip(st.columns(2), ("Embedding search (Qdrant)", "Keyword search (BM25)"), (vector_hits, word_hits)):
-        col.markdown(f"**{label}**")
-        for n, (cid, score) in enumerate(hits, start=1):
-            c = chunks[cid]
-            col.write(f"{n}. `{score:.3f}` {c['file_name']} p{c['pages'][0]}: {' '.join(c['text'].split())[:300]}")
+        if "answer" in r:
+            st.markdown(f"**The system's answer:** {r['answer'] or '(empty)'}" + (f"  \n*{r['outcome']}*" if r.get("outcome") else ""))
+        st.markdown("**What it returned** (green: holds the answer; ● used for the answer)")
+        for p in r["passages"]:
+            source = p.get("source") or {}
+            head = f"{p['rank']}. {'● ' if p.get('used') else ''}{source.get('pdf', '')} p{(source.get('pages') or ['?'])[0]}" + (
+                f" · {p['score']:.3f}" if isinstance(p.get("score"), (int, float)) else "")
+            (st.success if p.get("holds") else st.write)(f"{head}: {' '.join(p.get('text', '').split())[:500]}")
 
 
 def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
@@ -455,26 +441,35 @@ def agent_calls(st: Any, rows: Any, **_: Any) -> None:
 
 
 def compare(st: Any, rows: Any, **_: Any) -> None:
-    from bench import evaluate
-    kept = ["current", *reversed(evaluate.runs())]
-    cols = st.columns(2)
-    a = cols[0].selectbox("Run A", kept, index=min(1, len(kept) - 1))
-    b = cols[1].selectbox("Run B", kept, index=0)
-    if st.button("Compare"):
-        try:
-            st.markdown(evaluate.compare(a, b))
-        except config.BenchError as exc:
-            st.error(str(exc))
-    st.subheader("Score another search system")
-    st.caption("A JSONL file with one line per question of the test set (Pipeline → Test set): "
-               '{"uid": "...", "passages": ["text", ...]}, best first. A passage counts when it holds the evidence quote '
-               f"(or a run of {evaluate.WINDOW} of its words) and one of the answer's spans; a question with no line is a miss.")
+    from bench import evaluate, export
+    kept = list(reversed(evaluate.runs()))
+    if len(kept) >= 2:
+        cols = st.columns(2)
+        a = cols[0].selectbox("Run A", kept, index=1)
+        b = cols[1].selectbox("Run B", kept, index=0)
+        if st.button("Compare"):
+            try:
+                st.markdown(evaluate.compare(a, b))
+            except config.BenchError as exc:
+                st.error(str(exc))
+    st.subheader("Score a system's results against a golden set")
+    st.caption('A JSONL file with one line per golden question: {"uid": "...", "passages": [text or {"text", "source", "score"}, ...] best '
+               'first, and for a chatbot "answer" and "used" (the 1-based ranks it used). A passage holds the answer when it holds the '
+               f"evidence quote (or a run of {evaluate.WINDOW} of its words) and a span of the answer; a question with no line is a miss.")
+    goldens = sorted(export.GOLDEN.glob("golden-qa_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not goldens:
+        st.info("Write a golden set first (Pipeline tab).")
+        return
+    cols = st.columns(3)
+    golden = cols[0].selectbox("Golden set", [p.name for p in goldens])
+    name = cols[1].text_input("Name (e.g. dense, chatbot)")
+    decline = cols[2].text_input("Its 'no answer' phrase", "I don't know")
     upload = st.file_uploader("Results file", type=["jsonl"])
     if upload and st.button("Score it"):
         target = config.DATA_DIR / "ui" / Path(upload.name).name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(upload.getvalue())
-        ok, out = now(["score", str(target)])
+        ok, out = now(["score", str(target), "--golden", str(export.GOLDEN / golden), "--decline", decline, *(["--name", name] if name else [])])
         (st.markdown if ok else st.error)(out)
 
 

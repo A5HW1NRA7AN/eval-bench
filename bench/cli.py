@@ -1,6 +1,6 @@
-"""`bench` command line: the pipeline stages (segment, facts, questions, templates run, index, evaluate, or a track's
-stages with run), then checks, the workbook, golden sets and your verdicts, comparisons, template and group settings,
-and the web UI."""
+"""`bench` command line: the pipeline stages (segment, facts, questions, templates run, or a track's stages with run),
+then checks, the workbook, golden sets and your verdicts, scoring a system's results against a golden set,
+comparisons, template and group settings, and the web UI."""
 
 from __future__ import annotations
 
@@ -102,45 +102,21 @@ def questions(doc: str = DOC, force: bool = FORCE) -> None:
 
 @app.command()
 @_command(writes=True)
-def index() -> None:
-    """4. Build the local Qdrant test bed from every segment -> data/chunks.jsonl."""
-    from bench.testbed import run_index
-
-    run_index()
-
-
-@app.command()
-@_command(writes=True)
-def evaluate() -> None:
-    """5. Search the test bed with every question and score it -> data/report.md."""
-    from bench.checks import print_checks
-    from bench.evaluate import run_evaluate
-
-    if not print_checks(["questions", "templates", "index"]):
-        raise BenchError("the questions, template questions or test bed failed a check above: fix that before scoring")
-    run_evaluate()
-
-
-@app.command()
-@_command(writes=True)
 def run(track: str = typer.Option("both", help="general (facts and general questions), templates (template facts and "
                                                   "questions) or both; each track's golden set is written apart")) -> None:
     """Run a track's stages in order, checking each stage's output before the next one starts, then write the workbook
     and each track's golden set (data/golden/)."""
     from bench.checks import print_checks
-    from bench.evaluate import run_evaluate
     from bench.export import TRACKS, golden, run_export
     from bench.facts import run_facts
     from bench.orchestrator import run_questions, run_templates
     from bench.segments import run_segments
-    from bench.testbed import run_index
 
     tracks = list(TRACKS) if track == "both" else [track]
     if not set(tracks) <= set(TRACKS):
         raise BenchError("track must be general, templates or both")
     stages = {"segment": run_segments, **({"facts": run_facts, "questions": run_questions} if "general" in tracks else {}),
-              **({"templates": run_templates} if "templates" in tracks else {}),
-              **({"index": run_index, "evaluate": run_evaluate} if "general" in tracks else {})}  # the test bed scores both tracks
+              **({"templates": run_templates} if "templates" in tracks else {})}
     for name, stage in stages.items():
         typer.echo(f"\n== {name}")
         stage()
@@ -188,7 +164,7 @@ def review(uids: list[str] = typer.Argument(..., help="uids of facts or question
 
 @app.command()
 @_command()
-def check(stage: str = typer.Argument(None, help="segment, facts, questions, templates, index or evaluate (all if left out)")) -> None:
+def check(stage: str = typer.Argument(None, help="segment, facts, questions or templates (all if left out)")) -> None:
     """Check every stage's saved output without the LLM: is it complete, verbatim and in step?"""
     from bench.checks import STAGES, print_checks
 
@@ -343,7 +319,8 @@ def templates_coverage() -> None:
 
 @app.command()
 @_command()
-def compare(a: str = typer.Argument(..., help="A run in data/runs/, or 'current'"), b: str = typer.Argument("current", help="Another run")) -> None:
+def compare(a: str = typer.Argument(..., help="A run in data/runs/, or 'list' to list them"),
+            b: str = typer.Argument("", help="Another run (the newest if left out)")) -> None:
     """Two runs on the questions both scored (matched by content id): per type, and what one found that the other missed -> data/compare.md."""
     from bench.evaluate import compare as compare_runs
     from bench.evaluate import runs
@@ -352,6 +329,8 @@ def compare(a: str = typer.Argument(..., help="A run in data/runs/, or 'current'
     if a == "list":
         typer.echo("\n".join(runs()) or "no kept runs yet")
         return
+    if not b and not (b := (runs() or [""])[-1]):
+        raise BenchError("no kept runs yet: score one with `bench score`")
     text = compare_runs(a, b)
     write_text(config.DATA_DIR / "compare.md", text)
     typer.echo(text)
@@ -359,19 +338,20 @@ def compare(a: str = typer.Argument(..., help="A run in data/runs/, or 'current'
 
 @app.command()
 @_command()
-def score(path: str = typer.Argument(..., help="JSONL: one {\"uid\": ..., \"passages\": [text, ...]} per question, best first")) -> None:
-    """Score another search system by the text it returned for the golden questions (data/golden/) -> data/score-<file>.md."""
+def score(path: str = typer.Argument(..., help="Results JSONL: one line per question, {\"uid\", \"passages\": [...] best first, "
+                                                    "\"answer\" and \"used\" optional} (see SETUP.md)"),
+          golden: str = typer.Option(..., help="The golden set the results answer (data/golden/*.json)"),
+          name: str = typer.Option("", help="A short name for this system or run (the results file's name if left out)"),
+          decline: str = typer.Option("I don't know", help="What the system says when it has no answer (several: separate with |)")) -> None:
+    """Score a search system or chatbot by the text it returned for a golden set: passages that hold the answer (hit@k,
+    MRR), answers by regex, and declines -> data/runs/<run>-<name>/ (report.md, results.jsonl, manifest.json, stats.json)."""
     from pathlib import Path
 
-    from bench.evaluate import score_external
-    from bench.pdf import write_text
+    from bench.evaluate import score_results
 
-    source = Path(path)
-    if not source.exists():
-        raise BenchError(f"{path} not found")
-    text = score_external(source)
-    write_text(config.DATA_DIR / f"score-{source.stem}.md", text)
-    typer.echo(text)
+    folder = score_results(Path(path), Path(golden), name, decline)
+    typer.echo((folder / "report.md").read_text())
+    typer.echo(f"\nkept in {folder}")
 
 
 @app.command()

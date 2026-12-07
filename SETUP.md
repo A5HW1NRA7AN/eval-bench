@@ -14,8 +14,8 @@ How to install eval-bench, run the pipeline and read its results. For what the p
 8. [Workspaces](#8-workspaces)
 9. [Choose the model](#9-choose-the-model)
 10. [Templates, groups and question types](#10-templates-groups-and-question-types)
-11. [Score another search system](#11-score-another-search-system)
-12. [Compare runs](#12-compare-runs)
+11. [Score a search system or chatbot](#11-score-a-search-system-or-chatbot)
+12. [Compare scorings](#12-compare-scorings)
 13. [Re-runs, caching and fingerprints](#13-re-runs-caching-and-fingerprints)
 14. [Tests](#14-tests)
 15. [Contributing](#15-contributing)
@@ -26,8 +26,7 @@ How to install eval-bench, run the pipeline and read its results. For what the p
 | Tool | Used for |
 |---|---|
 | [uv](https://docs.astral.sh/uv/) | Python 3.11–3.13 and the dependencies (`.python-version` picks 3.12) |
-| [Docker](https://docs.docker.com/get-docker/) | the local Qdrant test bed |
-| [Ollama](https://ollama.com) | the embedding model `bge-m3` (about 1.2 GB), and the local fallback LLM `gemma4:12b` (about 8 GB) |
+| [Ollama](https://ollama.com) | the local fallback LLM `gemma4:12b` (about 8 GB) |
 
 To use the primary model, the self-hosted Gemma 4 31B, you also need its URL and key from the team. Without them, everything runs on the local 12B.
 
@@ -37,19 +36,12 @@ To use the primary model, the self-hosted Gemma 4 31B, you also need its URL and
 git clone <this repository> eval-bench && cd eval-bench
 
 uv sync --locked                 # the dependencies, exactly as in uv.lock
-ollama pull bge-m3               # embeddings for the test bed
 ollama pull gemma4:12b           # the local LLM (skip it if you'll only use the 31B)
-docker compose up -d             # Qdrant on 127.0.0.1:6333, its data in data/qdrant
 ```
 
 **Ollama's context length must be at least 32K.** Set it in the Ollama app's settings, or start the server with `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`. The code can't set it per request.
 
-Check that the services are up:
-
-```bash
-curl -s http://127.0.0.1:6333/healthz       # healthz check passed
-ollama list                                 # shows bge-m3 (and gemma4:12b)
-```
+Check that Ollama is up: `ollama list` shows `gemma4:12b`.
 
 ## 3. Configure
 
@@ -67,8 +59,6 @@ cp .env.example .env
 | `GEMMA_URL` | *(blank)* | the 31B endpoint, an OpenAI-compatible URL ending in `/v1` (from the team) |
 | `GEMMA_API_KEY` | *(blank)* | its key (from the team) |
 | `GEMMA_MODEL` | `gemma-4-31b-it` | the remote model's name |
-| `EMBED_MODEL` | `bge-m3` | the test bed's embedding model, served by Ollama |
-| `QDRANT_URL` | `http://127.0.0.1:6333` | the local Qdrant |
 | `LLM_REASONING` | `none` | the `reasoning_effort` sent to the model; leave it empty to send none |
 | `LLM_CONCURRENCY` | per model, see [§9](#9-choose-the-model) | LLM calls at once |
 | `ORCHESTRATOR_TEXT_CHARS` | per model, see [§9](#9-choose-the-model) | how much PDF text the template orchestrator may read |
@@ -84,12 +74,12 @@ The pipeline reads each PDF's text layer and doesn't run OCR: a page without usa
 The questions come in two **tracks** that are never mixed: the *general* track (facts, then general questions, covering every section) and the *templates* track (questions aimed at what people ask about a kind of document, see [§10](#10-templates-groups-and-question-types)). Run one or both:
 
 ```bash
-uv run bench run                     # both tracks: segment → facts → questions → templates run → index → evaluate
-uv run bench run --track general     # segment → facts → questions → index → evaluate
+uv run bench run                     # both tracks: segment → facts → questions → templates run
+uv run bench run --track general     # segment → facts → questions
 uv run bench run --track templates   # segment → templates run
 ```
 
-Each stage's output is checked before the next one starts. A run ends by writing the workbook and one golden set per track it ran (see [§6](#6-check-review-and-export-golden-sets)). The test bed scores both tracks, so `index` and `evaluate` run with the general track.
+Each stage's output is checked before the next one starts. A run ends by writing the workbook and one golden set per track it ran (see [§6](#6-check-review-and-export-golden-sets)).
 
 Or run one stage at a time:
 
@@ -99,8 +89,6 @@ Or run one stage at a time:
 | `uv run bench facts` | the LLM | `facts.jsonl` |
 | `uv run bench questions` | the LLM | `questions.jsonl` |
 | `uv run bench templates run` | the LLM | `templates.jsonl` |
-| `uv run bench index` | Ollama and Qdrant | `chunks.jsonl` and the Qdrant collection `bench_docs` |
-| `uv run bench evaluate` | Ollama and Qdrant | `results.jsonl`, `report.md`, `runs/<run>/` |
 
 Useful options:
 
@@ -138,13 +126,12 @@ uv run bench golden --track general --approved-only         # only the facts and
 
 **Your review.** `bench review` records a verdict on any fact or question by its `uid` (in the golden files and the workbook) in `data/reviews.json`, with your note and the item's text. Verdicts never change what is generated (the regex audit decides that); golden sets carry them, and `--approved-only` keeps approved items. It takes its own lock, so you can review while a stage runs.
 
-Start with `data/report.md`. Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
+Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
 
 **What's in `data/`** (git-ignored):
 
 | File | What it holds |
 |---|---|
-| `report.md`, `results.jsonl` | the scored report, and each question's top 100 chunks with its scores and split |
 | `golden/` | every golden set written, as JSON and CSV (see above) |
 | `reviews.json` | your verdicts on facts and questions, by uid |
 | `bench.xlsx` | every stage's output, the scores and the agent calls, as readable sheets |
@@ -153,14 +140,11 @@ Start with `data/report.md`. Every agent call is shown live in the terminal: wha
 | `facts.jsonl` | per section: verified facts, and rejected ones with their reasons |
 | `questions.jsonl` | per group of PDFs: the plan, verified questions with their evidence, and rejected ones |
 | `templates.jsonl` | per PDF: the template plan, facts and questions, and rejected ones |
-| `chunks.jsonl` | the test bed's chunks |
-| `runs/<run>/` | each `bench evaluate`: what it scored, its report, `manifest.json` (code, models, PDFs) and `stats.json` (rejections by rule, AI flags, scores) |
+| `runs/<run>/` | each `bench score`: its report, the scored questions with the passages returned, `manifest.json` (golden set, results file, scoring rule) and `stats.json` |
 | `topics.json`, `coverage.md` | your template switches and overrides and your groups of PDFs; the template coverage report |
-| `compare.md`, `score-<file>.md` | the latest `bench compare`, and each `bench score` |
+| `compare.md` | the latest `bench compare` |
 | `trace.jsonl`, `cache/` | every agent call (prompt, output, tokens, time), and every LLM answer |
-| `qdrant/`, `ui/` | Qdrant's storage; the UI's command logs and uploads |
-
-To look at the local services directly, import `postman/eval-bench.postman_collection.json` into Postman. It browses the test bed's chunks, filters them by PDF or section, runs a semantic search and lists the Ollama models. Collections for other teams' services, which name internal hosts, go in `postman/local/`, which is git-ignored.
+| `ui/` | the UI's command logs and uploads |
 
 ## 7. Web UI
 
@@ -172,15 +156,14 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 
 | Tab | What it shows or does |
 |---|---|
-| Overview | counts, every check and the scored report |
+| Overview | counts, every check, and the latest scoring's report |
 | Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes and downloads golden sets |
 | PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
 | Explore | a section's text with its facts, questions and rejections; the evidence highlighted |
-| Results | each question's rank, and what the search returned instead |
-| Search | live embedding and BM25 search over the test bed |
+| Results | a scoring's questions: the rank of the first passage holding the answer, the outcome, and the passages returned, those holding the answer marked |
 | Configure | templates and intents on or off, a section's templates, and groups of PDFs |
 | Agent calls | the latest calls, each with its prompt and output |
-| Compare | two runs side by side, and scoring another system's results file |
+| Compare | two scorings side by side, and scoring a results file against a golden set |
 
 The sidebar picks the workspace and the model, shows whether the 31B endpoint is up and what is running, and has a Stop button that works like Ctrl-C. The UI only reads `data/`: every change runs as the matching `bench` command, under the same lock as the command line.
 
@@ -193,7 +176,7 @@ mkdir -p workspaces/trial/pdfs                  # then copy its PDFs there
 BENCH_WORKSPACE=trial uv run bench run
 ```
 
-It uses `workspaces/<name>/pdfs`, `workspaces/<name>/data` and its own Qdrant collection `bench_docs_<name>`; `question_types.toml`, `vocab.toml` and `templates/` are shared. `BENCH_WORKSPACE` must be set in the shell or before the command, not in `.env`. In the UI, create or pick a workspace in the sidebar.
+It uses `workspaces/<name>/pdfs` and `workspaces/<name>/data`; `question_types.toml`, `vocab.toml` and `templates/` are shared. `BENCH_WORKSPACE` must be set in the shell or before the command, not in `.env`. In the UI, create or pick a workspace in the sidebar.
 
 Try new PDFs in a workspace first. Adding a PDF to the main set changes which words the library never mentions, so every group's general questions are planned again.
 
@@ -229,49 +212,63 @@ These choices are saved in `data/topics.json`. A PDF in no group is paired only 
 
 **To add a kind of document,** add a TOML file to `templates/` with the same fields as the others; `bench check templates` reports any mistake. **To add or change a question type,** edit `question_types.toml`; no code is needed. **Absent terms** for unanswerable questions come from the word lists in `vocab.toml`. Each change redoes only the rows it affects (see [§13](#13-re-runs-caching-and-fingerprints)).
 
-## 11. Score another search system
+## 11. Score a search system or chatbot
 
-Any search system can be scored from the passage text it returns, without access to its index:
+Any search system or chatbot can be scored against a golden set from the text it returns, without access to its index:
 
-1. Write a golden set: `uv run bench golden --track general` (or `--track templates`) → `data/golden/golden-qa_….json`.
-2. Search with every question in it, and write one line per question to a JSONL file, the passages best first:
+1. **Write a golden set:** `uv run bench golden --track general` (or `--track templates`) → `data/golden/golden-qa_….json`.
+2. **Ask the system every question in it** and write a **results file**: one JSON line per question, its passages best first. A chatbot adds its `answer` and the 1-based ranks of the passages it `used`:
+   ```json
+   {"uid": "7bb5231446be", "passages": [{"text": "…", "source": {"pdf": "…", "pages": [37, 37]}, "score": 0.82}, "plain text works too"], "answer": "15%", "used": [1]}
+   ```
    ```python
    import json
 
    golden = json.load(open("data/golden/golden-qa_general_5pdfs_2026-12-07_4dbc7225181c.json"))  # your file
    with open("results.jsonl", "w") as out:
        for q in golden["questions"]:
-           passages = my_search(q["question"], k=10)   # your system: a list of passage texts, best first
+           passages = my_search(q["question"], k=20)   # your system: passage texts (or dicts), best first
            out.write(json.dumps({"uid": q["uid"], "passages": passages}) + "\n")
    ```
-3. Score it: `uv run bench score results.jsonl` → `data/score-results.md`.
+3. **Score it:**
+   ```bash
+   uv run bench score results.jsonl --golden data/golden/<file>.json --name my-search
+   uv run bench score answers.jsonl --golden data/golden/<file>.json --name my-bot --decline "I don't know"
+   ```
+   The report prints and is kept, with every scored question, in `data/runs/<run>-<name>/`.
 
-A passage counts when it holds the question's evidence quote (or a run of 10 of its words) and one of the answer's spans, compared word for word whatever the case, punctuation or table layout. Every answerable question is scored, and one with no line counts as a miss. General and template questions are reported apart.
+**How it is scored:**
+- **A passage holds the answer** when it holds the question's evidence quote (or a run of 10 of its words) and a span of the answer, compared word for word: case, punctuation, thousands separators and table layout don't count.
+- **hit@k and MRR** come from the rank of the first passage that holds the answer. Every answerable question is scored; one with no line counts as a miss, and a uid given twice is refused.
+- **An answer is right** when it holds every span of the golden answer. Rewording ("every six months" for "once in 6 months") counts as wrong, so this is a lower bound.
+- **Each answer gets one of four outcomes:** right, from a passage that holds the answer (one it `used`, or any returned if it doesn't say); right, but not from such a passage; wrong, though such a passage was returned; wrong, and none was returned.
+- **Unanswerable questions** should be declined: the answer holds the `--decline` phrase (several: separate with `|`). For a search with no answers, the report compares its top scores instead.
 
-Each question has a `split`: tune the system on `dev`, and report `held-out`.
+Each question has a `split`: tune a system on `dev`, and report `held-out`.
 
-## 12. Compare runs
+**Our test bed and chatbot.** We try golden sets on a local Qdrant (`bge-m3` embeddings; dense, BM25 and hybrid search) and a minimal chatbot over it. They write results files for `bench score`, and live in a git-ignored `local/` folder that isn't published.
 
-Every `bench evaluate` keeps its run in `data/runs/`.
+## 12. Compare scorings
+
+Every `bench score` keeps its scoring in `data/runs/`.
 
 ```bash
 uv run bench compare list                    # the kept runs
-uv run bench compare <run> [<run>|current]   # two runs → data/compare.md
+uv run bench compare <run> [<run>]           # two runs (the newest if the second is left out) → data/compare.md
 ```
 
-Questions are matched by content id, and only those both runs scored are compared. The report gives each hit rate per type with McNemar's p, and lists the questions one run found and the other missed.
+Questions are matched by content id, and only those both runs scored are compared. The report gives each hit rate per type with McNemar's p, says how each run was scored, and lists the questions one run found and the other missed.
 
 ## 13. Re-runs, caching and fingerprints
 
 - **Cache.** Every LLM answer is cached in `data/cache/`, keyed by model, settings, instructions, schema and prompt, so a re-run asks only what it hasn't asked before. `bench --no-cache <command>` asks again.
 - **Fingerprints.** Every saved row carries a fingerprint of what made it: prompts, output schemas, question types, settings and the text or facts it came from. A run skips rows whose fingerprint is current and redoes the rest, plus rows whose kept items no longer pass the audit. Editing a prompt or `question_types.toml` redoes exactly what it affects.
 - **Safe stops.** Files are written atomically, so stopping a stage never corrupts one.
-- **Consistency.** `bench evaluate` first checks the questions, the template questions and the test bed, and stops if a question's evidence no longer matches the indexed text.
 
 ## 14. Tests
 
 ```bash
-uv run pytest                                  # offline: no LLM, Ollama or Qdrant needed
+uv run pytest                                  # offline: no LLM or Ollama needed
 uvx ruff check --select F,E9 bench tests       # lint: undefined names, unused imports, syntax errors
 uv run bench check                             # the saved data is complete and in step
 ```
@@ -313,9 +310,6 @@ Every change keeps the project's rules:
 |---|---|
 | `another bench command is writing data/` | Another run (from the terminal or the UI) holds the lock. Wait for it, or stop it. |
 | `N sections failed in a row (is the LLM endpoint up?)` | The LLM endpoint is probably down; the remote 31B is off after about 9 pm IST. Re-run later and it resumes, or switch to `LLM_PROVIDER=ollama`. |
-| `Qdrant is not reachable` | Start it: `docker compose up -d`. |
 | On Ollama, agents ignore part of a long prompt | Ollama cuts prompts longer than its context length. Raise it to at least 32K (see [§2](#2-install)). |
 | `the UI needs Streamlit` | Start the UI with the extra: `uv run --extra ui bench ui`. |
 | A change to a prompt or type seems to redo too much | That's the fingerprint: everything that depends on the change is redone. Use `--doc` to limit a run to some PDFs. |
-
-`bench index` only ever rebuilds the local Qdrant test bed.

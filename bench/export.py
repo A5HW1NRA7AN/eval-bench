@@ -25,7 +25,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from bench import config
 from bench.checks import all_checks
 from bench.config import DATA_DIR, BenchError
-from bench.evaluate import KS, RESULTS, _git, by_method, split_of, summary, test_set_id
+from bench.evaluate import _git, split_of, test_set_id
 from bench.facts import FACTS
 from bench.llm import TRACE
 from bench.orchestrator import generation_stats, question_stats
@@ -33,7 +33,6 @@ from bench.pdf import PAGES, read_jsonl, write_text
 from bench.questions import question_rows
 from bench.segments import SEGMENTS
 from bench.templates import current_questions, pdf_rows, templates
-from bench.testbed import CHUNKS
 from bench.verify import reason_group, uid
 
 WORKBOOK = DATA_DIR / "bench.xlsx"
@@ -86,22 +85,11 @@ def home(q: dict[str, Any]) -> str | None:
 
 def run_export() -> Path:
     segments, facts, questions, topical = read_jsonl(SEGMENTS, missing_ok=True), read_jsonl(FACTS, missing_ok=True), question_rows(), pdf_rows()
-    results, trace = read_jsonl(RESULTS, missing_ok=True), read_jsonl(TRACE, missing_ok=True)
-    chunks = {c["chunk_id"]: c for c in read_jsonl(CHUNKS, missing_ok=True)}
+    trace = read_jsonl(TRACE, missing_ok=True)
     facts_by = {r["segment_id"]: r for r in facts}
     kept_in, rejected_in = (Counter(home(q) for r in questions for q in r[field]) for field in ("questions", "rejected"))
-    scored = {r["uid"]: r for r in results}  # by content id, so stale results don't match
     reviews = load_reviews()
     verdict = lambda item: reviews.get(item.get("uid", ""), {}).get("verdict")  # a person's review, if any
-    templated = [r for r in results if "template" in r and r.get("answerable", True)]
-    answerable = [r for r in results if r.get("answerable", True) and "template" not in r]
-
-    def missed(r: dict[str, Any]) -> bool:  # an answerable question whose evidence wasn't in the top 10: shaded red
-        return bool(r.get("answerable", True) and r.get("hit@10") == 0)
-
-    def passage(cid: str) -> str:
-        c = chunks.get(cid)
-        return f"{c['file_name']} p{c['pages'][0]}: {' '.join(c['text'].split())[:300]}" if c else cid
 
     book = Workbook()
     book.remove(book.active)
@@ -115,11 +103,6 @@ def run_export() -> Path:
          "detail": f"{sum(len(r['rejected']) for r in questions)} rejected by the regex audit; "
                    f"{flags(q for r in questions for q in r['questions'])} kept with an AI reviewer flag; "
                    f"test set {test_set_id([q for r in questions for q in r['questions']])}"},
-        {"stage": "test bed", "rows": len(chunks), "detail": "chunks in Qdrant"},
-        {"stage": "evaluate", "rows": len(results),
-         "detail": ", ".join(f"{m} {v:.2f}" for m, v in summary(answerable, "type")[0].items() if m.startswith(("hit", "rr")))
-         + f" (general); {sum(not r.get('answerable', True) for r in results)} unanswerable; {len(templated)} template"
-         if answerable else "not run"},
         {"stage": "agent calls", "rows": len(trace), "detail": f"{sum(t['seconds'] for t in trace) / 60:.1f} min in data/trace.jsonl"},
     ])
     _sheet(book, "Segments", [
@@ -143,10 +126,8 @@ def run_export() -> Path:
          "repaired_from": q.get("original"), "repair_of": q.get("repair_of"),
          "ai_review": q.get("review", {}).get("verdict"), "ai_review_reason": q.get("review", {}).get("reason"),
          "question_before_review": q.get("review", {}).get("original"), "verdict": verdict(q),
-         "fact_ids": ", ".join(q["fact_ids"]), "evidence": "\n---\n".join(ev["quote"] for ev in q["evidence"]),
-         "first_rank": scored.get(q["uid"], {}).get("first_rank"),
-         **{f"hit@{k}": scored.get(q["uid"], {}).get(f"hit@{k}") for k in KS}}
-        for r in questions for q in r["questions"]], bad=lambda row: missed(scored.get(row["uid"], {})))
+         "fact_ids": ", ".join(q["fact_ids"]), "evidence": "\n---\n".join(ev["quote"] for ev in q["evidence"])}
+        for r in questions for q in r["questions"]])
     _sheet(book, "Rejected questions", [{"group": r["group"], "segment_id": home(q), "item": q.get("item"), "reason": q["reason"],
                                          "type": q["type"], "question": q["question"], "answer": q.get("answer"),
                                          "fact_ids": ", ".join(q["fact_ids"]), "repair_of": q.get("repair_of")}
@@ -180,28 +161,13 @@ def run_export() -> Path:
              "type": q["type"], "question": q["question"], "answer": q.get("answer"), "repaired_from": q.get("original"),
              "repair_of": q.get("repair_of"), "ai_review": q.get("review", {}).get("verdict"),
              "ai_review_reason": q.get("review", {}).get("reason"), "verdict": verdict(q),
-             "evidence": "\n---\n".join(ev["quote"] for ev in q["evidence"]), "first_rank": scored.get(q["uid"], {}).get("first_rank"), **{f"hit@{k}": scored.get(q["uid"], {}).get(f"hit@{k}") for k in KS}}
-            for r in topical for q in r["questions"]], bad=lambda row: missed(scored.get(row["uid"], {})))
+             "evidence": "\n---\n".join(ev["quote"] for ev in q["evidence"])}
+            for r in topical for q in r["questions"]])
         _sheet(book, "Rejected template items", [{"segment_id": x["segment_id"], "stage": stage, "reason": x["reason"],
                                                   "intent": x.get("intent"), "text": x.get("question") or x.get("claim"),
                                                   "repair_of": x.get("repair_of"), "quote": x.get("quote")}
                                                  for r in topical for stage, items in (("fact", r["rejected_facts"]), ("question", r["rejected"]))
                                                  for x in items])
-    _sheet(book, "Results", [
-        {"question_id": r["question_id"], "type": r["type"], "intent": r.get("intent"), "question": r["question"],
-         "answerable": r.get("answerable", True),
-         "first_rank": r.get("first_rank"), **{f"hit@{k}": r.get(f"hit@{k}") for k in KS}, "rr": r.get("rr"),
-         "all_facts@10": r.get("all_facts@10"), "top_score": r["top_score"] if r.get("ranked") else None,
-         "expected": "\n---\n".join(r["expected"]),
-         **{f"top{n}": f"{score:.3f} {passage(cid)}" for n, (cid, score) in enumerate(r["ranked"][:3], start=1)}}
-        for r in results], bad=missed)
-    if answerable:
-        _sheet(book, "Metrics by type", summary(answerable, "type"))
-        if all("baselines" in r for r in answerable):
-            _sheet(book, "Metrics by method", by_method(answerable))
-        _sheet(book, "Metrics by PDF", summary(answerable, "document"))
-    if templated:
-        _sheet(book, "Metrics by intent", summary(templated, "intent"))
     rejects = Counter((stage, reason_group(item["reason"])) for stage, rows, field in
                       (("facts", facts, "rejected"), ("questions", questions, "rejected"),
                        ("template facts", topical, "rejected_facts"), ("template questions", topical, "rejected"))

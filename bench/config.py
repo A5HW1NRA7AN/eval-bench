@@ -96,8 +96,6 @@ class Settings:
     llm_model: str
     reasoning: str  # sent as reasoning_effort; "none" turns Gemma 4's thinking off
     ollama_url: str
-    embed_model: str
-    qdrant_url: str
     concurrency: int = 1  # LLM calls at once
     orchestrator_text_chars: int = 0  # PDF text one orchestrator call may read beside its map
 
@@ -130,8 +128,6 @@ def settings() -> Settings:
         llm_model=model,
         reasoning=env("LLM_REASONING", "none"),
         ollama_url=ollama_url,
-        embed_model=env("EMBED_MODEL", "bge-m3"),
-        qdrant_url=env("QDRANT_URL", "http://127.0.0.1:6333"),
         concurrency=concurrency,
         orchestrator_text_chars=text_chars,
     )

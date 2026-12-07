@@ -1,10 +1,11 @@
-# Secrets: every .env and *.env file except the example, Postman environments (they can hold keys),
-# and private Postman collections (internal hosts)
+# Secrets: every .env and *.env file except the example, and Postman environments (they can hold keys)
 .env*
 *.env
 !.env.example
 *.postman_environment.json
-postman/local/
+
+# Local tools, never published: the Qdrant test bed, the chatbot and Postman collections (see local/README.md)
+local/
 
 # Inputs: PDFs are never committed (some are licensed)
 pdfs/
