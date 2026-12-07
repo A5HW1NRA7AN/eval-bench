@@ -191,7 +191,7 @@ def check_templates() -> list[Check]:
                f"{len(topics['sections'])} overrides, {len(topics['switches'])} switches")]
     if not SEGMENTS.exists():
         return checks
-    tmpls, topics, kinds, corpus, general = template_inputs()
+    tmpls, topics, kinds, corpus = template_inputs()
     rows = {r["file_name"]: r for r in pdf_rows()}
     pdfs: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for s in read_jsonl(SEGMENTS, missing_ok=True):
@@ -201,7 +201,7 @@ def check_templates() -> list[Check]:
     stale += [n for n in rows if n not in pdfs]  # rows of PDFs that are gone
     failed = {n: len(r["failed_calls"]) for n, r in rows.items() if r["failed_calls"]}
     failing = [p for n, r in rows.items() if n in pdfs
-               for p in row_problems(r, {s["segment_id"]: s for s in pdfs[n]}, tmpls, kinds, corpus, general)]
+               for p in row_problems(r, {s["segment_id"]: s for s in pdfs[n]}, tmpls, kinds, corpus)]
     by = Counter(c["by"] for c in categorised(list(rows.values())).values() if c["templates"])
     return checks + [
         ("every PDF has template questions made from today's inputs", not stale,

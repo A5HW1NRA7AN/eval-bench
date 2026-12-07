@@ -25,7 +25,6 @@ from bench.orchestrator import (
 )
 from bench.templates import styles
 from bench.templates import templates as load_templates
-from bench.verify import plain
 
 REPO = load_templates()  # the committed templates/ files
 NO_TOPICS = {"switches": {}, "sections": {}}
@@ -139,7 +138,7 @@ def test_a_long_plan_is_split_into_groups_of_sections(monkeypatch, agents):
     assert labels == ["book.pdf animal_care group 1/2", "book.pdf animal_care group 2/2"]
 
 
-def test_a_rejected_question_is_repaired_once_with_the_reason_but_never_to_differ_from_a_general_one(monkeypatch, agents):
+def test_a_rejected_question_is_repaired_once_with_the_reason_and_general_questions_are_never_consulted(monkeypatch, agents):
     quote = "To prevent mastitis, keep the shed floor dry and clean the udder before milking."
     fact = {"fact_id": "book-01:tf01", "segment_id": "book-01", "template": "animal_care", "intent": "prevention", "subject": "mastitis",
             "claim": "Keeping the shed floor dry prevents mastitis.", "quote": quote, "start": P3, "end": P3 + len(quote), "pages": [1, 1],
@@ -155,17 +154,17 @@ def test_a_rejected_question_is_repaired_once_with_the_reason_but_never_to_diffe
             return {"questions": [{**draft, "question": "How can farmers prevent mastitis in a dairy shed?"}]}
         if "TYPE: direct" in system:  # its answer isn't in the quote
             return {"questions": [{**draft, "question": "How can a farmer prevent mastitis?", "answer": "keep the floor very dry"}]}
-        return {"questions": [{**draft, "question": "How do I stop mastitis in cows?"}]}  # a general question already asks this
+        return {"questions": [{**draft, "question": "How do I stop mastitis in cows?"}]}  # may match a general question: still kept
 
     agents(reply)
     kinds = styles(REPO)
     writers = {n: llm.agent(question_stage.Drafts, question_stage.WRITER_PROMPT + f"{n}: {t['prompt']}") for n, t in kinds.items()}
     reviewer = llm.agent(question_stage.Reviews, question_stage.REVIEWER_PROMPT)
-    questions, rejected = orchestrator.write_questions([fact], {"book-01": _segment()}, REPO, kinds, writers, reviewer, "",
-                                                       {plain("How do I stop mastitis in cows?")}, [])
-    assert [(q["question_id"], q["repair_of"], q["original"], q["subject"]) for q in questions] == [
-        ("book-01:t01", "answer not found in its facts' quotes", "How can a farmer prevent mastitis?", "mastitis")]
-    assert [(x["reason"], "repair_of" in x) for x in rejected] == [("same as a general question", False)]
+    questions, rejected = orchestrator.write_questions([fact], {"book-01": _segment()}, REPO, kinds, writers, reviewer, "", [])
+    assert [(q["question_id"], q.get("repair_of"), q.get("original"), q["subject"]) for q in questions] == [
+        ("book-01:t01", "answer not found in its facts' quotes", "How can a farmer prevent mastitis?", "mastitis"),
+        ("book-01:t02", None, None, "mastitis")]
+    assert rejected == []
     (repair,) = [p for p in prompts if "A CHECK REJECTED" in p]  # one repair call, for the one repairable draft
     assert "reason: answer not found in its facts' quotes" in repair and "Copy the answer word for word" in repair
 

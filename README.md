@@ -25,7 +25,7 @@ LLM agents read the PDFs, extract facts and write questions about them. A **rege
 | | |
 |---|---|
 | **Input** | PDFs: books, booklets, handbooks, statistical reports, scheme documents |
-| **Output** | A verified test set (`testset.json`, `testset.csv`), a scored report (`report.md`) and a workbook of everything (`bench.xlsx`) |
+| **Output** | Golden sets, one per track (facts and questions with their evidence and your verdicts, as JSON and CSV in `data/golden/`), a scored report (`report.md`) and a workbook of everything (`bench.xlsx`) |
 | **Models** | Gemma 4 31B (self-hosted, the primary model) or Gemma 4 12B on Ollama (the local fallback); `bge-m3` embeddings |
 | **Search under test** | A local Qdrant test bed, plus any other system through `bench score` |
 | **Interface** | The `bench` command line and a Streamlit web UI (`bench ui`) |
@@ -50,7 +50,7 @@ uv run bench run                               # every stage; then read data/rep
 
 ```
 PDFs ──► segment ──┬──► facts ──► questions ──┬──► evaluate ──► report.md
-                   ├──► templates run ────────┤                testset.json
+                   ├──► templates run ────────┤                golden sets
                    └──► index (test bed) ─────┘
 ```
 
@@ -63,7 +63,7 @@ PDFs ──► segment ──┬──► facts ──► questions ──┬─
 | 4 | `index` | Cuts every section into chunks of up to 1,200 characters, embeds them with `bge-m3` and stores them in Qdrant | none | `chunks.jsonl` |
 | 5 | `evaluate` | Searches with every question. A hit is a returned chunk that overlaps the question's evidence quote | none | `report.md`, `results.jsonl` |
 
-`bench run` runs every stage in order and checks each stage's output before the next one starts. `bench export` writes everything to one workbook, and `bench testset` writes the test set to hand to another team. Every agent call is shown live, saved to `data/trace.jsonl` and cached, so a re-run only asks the model what it hasn't asked before.
+**Two tracks, never mixed.** The *general* track (facts, then questions) covers every section evenly; the *templates* track (templates run) asks what people ask about a kind of document. `bench run --track general`, `--track templates` or `both` (the default) runs a track's stages in order, checking each stage's output before the next one starts, then writes the workbook and one golden set per track. `bench golden` writes a golden set on its own, for the general track or for the templates you pick. Every agent call is shown live, saved to `data/trace.jsonl` and cached, so a re-run only asks the model what it hasn't asked before.
 
 <details>
 <summary><b>More on each stage</b></summary>
@@ -94,6 +94,7 @@ The agents write; code decides what is kept.
 - **Answers come from the quotes.** A question's answer must appear in its facts' quotes word for word, allowing only for differences in whitespace, quote marks and dashes.
 - **Each type has its own rules.** For example, a keyword query is 2–8 words, a precise answer holds a number, and a paraphrase borrows at most half of its quote's content words.
 - **AI review is advice only.** A reviewer agent can reword or flag a question; its flags are recorded and reported, but only the audit decides.
+- **People review too.** `bench review` records your verdict on a fact or question: approved, wrong or needs fix, with a note. Golden sets carry the verdicts and can keep approved items only. A verdict never changes what is generated.
 - **Never tuned to the search.** No question is kept or dropped because of how a search did on it. Prompts change only on generation numbers: audit pass rates, coverage and repairs.
 - **Traceable and repeatable.** Rejected items are kept with their reason. Every kept fact and question has a content id that stays the same across runs, and each saved row carries a fingerprint of what made it, so a change redoes exactly the rows it affects.
 
@@ -131,25 +132,28 @@ The types live in `question_types.toml` (count, source, prompt and audit rules),
 | `multi_hop` | two facts from different sections, or from PDFs grouped together | facts from two sections, a span from each |
 | `unanswerable` | a fact, about something the library never mentions (e.g. *yak* where the PDF says *cattle*) | no word of the absent term appears in the library |
 
-A question from the test set. Its answer is copied from the quote, the quote is the PDF's own text, and `start` and `end` place it in the section:
+A question from a golden set. Its answer is copied from the quote, the quote is the PDF's own text, `start` and `end` place it in the section, and `fact_uids` point at the set's facts:
 
 ```json
 {
   "uid": "7bb5231446be",
-  "set": "general",
+  "question_id": "5-animal-nutrition-nddb-booklet-03-2:q02",
   "type": "paraphrased",
   "split": "dev",
   "question": "What is the maximum amount of cottonseed meal I can put in a cow's overall diet without it being risky?",
   "answer": "15%",
   "answerable": true,
+  "fact_uids": ["c2ffab562fc2"],
   "evidence": [{
-    "file_name": "5. Animal-Nutrition-NDDB booklet.pdf",
+    "pdf": "5. Animal-Nutrition-NDDB booklet.pdf",
     "segment_id": "5-animal-nutrition-nddb-booklet-03-2",
     "pages": [37, 37],
     "quote": "Cottonseed\nmeal can be safely included up to 15% in total ration of cattle.",
     "start": 14628,
     "end": 14703
-  }]
+  }],
+  "ai_review": "keep",
+  "verdict": "unreviewed"
 }
 ```
 
@@ -183,7 +187,7 @@ The report breaks these down by question type and by PDF, and adds:
 
 Two more commands:
 - **`bench compare`** compares two runs on the questions both scored, per type with McNemar's test, and lists what one found and the other missed.
-- **`bench score`** scores another search system from the passage text it returned for each test-set question. See [SETUP.md](SETUP.md#11-score-another-search-system).
+- **`bench score`** scores another search system from the passage text it returned for each question of a golden set. See [SETUP.md](SETUP.md#11-score-another-search-system).
 
 ## Latest results
 
@@ -196,7 +200,7 @@ Run of 23 November 2026: five PDFs on dairy farming, animal nutrition, dairy hus
 | General | hybrid (BM25 + embeddings) | 284 | 0.77 | 0.99 | 0.86 |
 | Template | embeddings | 338 | 0.60 | 0.91 | 0.71 |
 
-The test set holds 639 questions: 301 general (284 answerable, 17 unanswerable) and 338 template questions; 529 are dev and 110 held-out. Keyword search beating embeddings is a warning, explained below.
+That run scored 639 questions: 301 general (284 answerable, 17 unanswerable) and 338 template questions; 529 were dev and 110 held-out. Keyword search beating embeddings is a warning, explained below.
 
 ## Limitations
 
@@ -222,7 +226,7 @@ bench/                  the pipeline, one flat package
   testbed.py            stage 4: chunks, embeddings, Qdrant and BM25
   evaluate.py           stage 5: scoring, bench compare, bench score
   checks.py             bench check
-  export.py             bench export, bench testset
+  export.py             bench export, bench golden, bench review
   ui.py                 bench ui (Streamlit)
 tests/                  offline tests: no LLM or Qdrant needed
 templates/              topic templates, one TOML file per kind of document

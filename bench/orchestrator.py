@@ -166,7 +166,6 @@ HINTS = {  # by reason_group: what to change, so a repair isn't a guess
     "needs N-N answer parts, has N": 'Give as many answer parts as the check names, each copied from a quote, joined with "; ".',
     "the answer needs a span from each fact": 'Copy one part of the answer from each fact\'s quote, joined with "; ".',
 }
-NO_REPAIR = {"same as a general question"}  # depends on another stage's rows, so a repair would make runs differ
 
 
 class Subject(BaseModel):
@@ -484,7 +483,7 @@ def settle(units: list[tuple[str, str, dict[str, dict]]], drafts: list[list[dict
     jobs, asked = [], []
     for k, (label, _, _) in enumerate(units):
         for j, d in enumerate(drafts[k]):
-            if (problem := audit(d, k)) and reason_group(problem) not in NO_REPAIR:
+            if problem := audit(d, k):
                 role, agent, prompt, redraft = repair(k, d, problem)
                 jobs.append((role, agent, prompt, label))
                 asked.append((k, j, problem, redraft))
@@ -511,7 +510,7 @@ def settle(units: list[tuple[str, str, dict[str, dict]]], drafts: list[list[dict
 
 
 def write_questions(kept: list[dict[str, Any]], segments: dict[str, dict[str, Any]], tmpls: dict[str, Template],
-                    kinds: dict[str, dict], workers: dict[str, Any], reviewer: Any, corpus: str, general: set[str],
+                    kinds: dict[str, dict], workers: dict[str, Any], reviewer: Any, corpus: str,
                     failed: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Per (section, template): a writer per style (each sees the drafts before it), then the shared tail (settle):
     one repair of every draft the audit rejects, the question reviewer's flags and the final audit."""
@@ -533,7 +532,7 @@ def write_questions(kept: list[dict[str, Any]], segments: dict[str, dict[str, An
             drafts[k] += [{"type": style, **d.model_dump()} for d in (out.questions[:limit] if out else [])]
 
     def audit(q: dict[str, Any], k: int) -> str | None:
-        return template_question_problem(q, units[k][2], kinds, corpus, general)
+        return template_question_problem(q, units[k][2], kinds, corpus)
 
     def repair(k: int, d: dict[str, Any], problem: str) -> tuple:
         sid, name, short = units[k]
@@ -571,7 +570,7 @@ def fingerprint(segments: list[dict[str, Any]], tmpls: dict[str, Template], topi
     told = {n: {k: t[k] for k in ("prompt", "rules", "review")} for n, t in kinds.items()}
     schemas = [m.model_json_schema() for m in (Plan, fact_stage.Pointers, fact_stage.Reviews, question_stage.Drafts, question_stage.Reviews)]
     texts = [CATEGORISE_PROMPT, READER_PROMPT, PLAN_PROMPT, EXTRACTOR_PROMPT, fact_stage.REVIEWER_PROMPT, question_stage.WRITER_PROMPT,
-             question_stage.REVIEWER_PROMPT, WRITER_NOTE, QUESTION_REPAIR, HINTS, sorted(NO_REPAIR)]
+             question_stage.REVIEWER_PROMPT, WRITER_NOTE, QUESTION_REPAIR, HINTS]
     return uid(TEMPLATES_VERSION, texts, [inspect.getsource(f) for f in BUILDERS], schemas, on, told, ORCHESTRATOR_SETTINGS,
                PART_CHARS, MAP_CHARS, PLAN_ENTRIES, MAP_OPENING, READ_PER_INTENT, BRIEF_CHARS, CUE_BEFORE, SUBJECT_BEFORE,
                Path(segments[0]["file_name"]).stem,
@@ -624,15 +623,10 @@ def question_numbers(kept: list[dict[str, Any]], rejected: list[dict[str, Any]],
                           "repairs": repairs}}
 
 
-def generation_stats(rows: list[dict[str, Any]], general: list[dict[str, Any]]) -> dict[str, Any]:
-    """What the template stage spent and kept, from its rows: changes to it are judged on these, never on retrieval.
-    `general` is the general questions, to count template questions whose evidence overlaps theirs."""
+def generation_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the template stage spent and kept, from its rows: changes to it are judged on these, never on retrieval."""
     entries = [e for r in rows for e in r["entries"]]
     kept = [q for r in rows for q in r["questions"]]
-    spans: dict[str, list[tuple[int, int]]] = {}
-    for q in general:
-        for ev in q["evidence"]:
-            spans.setdefault(ev["segment_id"], []).append((ev["start"], ev["end"]))
     return {
         "pdfs": len(rows), "failed_calls": sum(len(r["failed_calls"]) for r in rows),
         **question_numbers(kept, [x for r in rows for x in r["rejected"]], sum((Counter(r["calls"]) for r in rows), Counter())),
@@ -643,14 +637,12 @@ def generation_stats(rows: list[dict[str, Any]], general: list[dict[str, Any]]) 
         "facts": {"kept": sum(len(r["facts"]) for r in rows),
                   "rejected": dict(Counter(reason_group(x["reason"]) for r in rows for x in r["rejected_facts"]))},
         "cells": len({(q["template"], q["intent"], q["subject"].lower()) for q in kept}),
-        "overlap_with_general": sum(any(a < ev["end"] and b > ev["start"] for ev in q["evidence"] for a, b in spans.get(ev["segment_id"], []))
-                                    for q in kept),
     }
 
 
 def run_templates(doc: str | None = None, force: bool = False) -> None:
     """Template facts and questions for every PDF, planned by the orchestrator -> data/templates.jsonl."""
-    tmpls, topics, kinds, corpus, general = inputs()
+    tmpls, topics, kinds, corpus = inputs()
     done = {r["file_name"]: r for r in pdf_rows()}
     extractor, fact_reviewer = llm.agent(fact_stage.Pointers, EXTRACTOR_PROMPT), llm.agent(fact_stage.Reviews, fact_stage.REVIEWER_PROMPT)
     writers = {n: llm.agent(question_stage.Drafts, question_stage.WRITER_PROMPT + f"{n}: {t['prompt']}") for n, t in kinds.items()}
@@ -662,7 +654,7 @@ def run_templates(doc: str | None = None, force: bool = False) -> None:
         return fingerprint(segs, tmpls, topics, kinds)
 
     def valid(row: dict[str, Any], segs: list[dict[str, Any]]) -> bool:
-        return not row_problems(row, {s["segment_id"]: s for s in segs}, tmpls, kinds, corpus, general)
+        return not row_problems(row, {s["segment_id"]: s for s in segs}, tmpls, kinds, corpus)
 
     def work(unit: tuple[str, list[dict[str, Any]]]) -> None:
         (file_name, segs), before, failed = unit, Counter(llm.CALLS), []
@@ -672,7 +664,7 @@ def run_templates(doc: str | None = None, force: bool = False) -> None:
         plans = plan(file_name, segs, entries, tmpls, planner, failed)
         found = extract([e for e in entries if e.get("pick")], by_id, tmpls, extractor, failed)
         kept, rejected_facts = audit_facts(found, by_id, tmpls, fact_reviewer, failed)
-        questions, rejected = write_questions(kept, by_id, tmpls, kinds, writers, question_reviewer, corpus, general, failed)
+        questions, rejected = write_questions(kept, by_id, tmpls, kinds, writers, question_reviewer, corpus, failed)
         s = settings()
         done[file_name] = {"file_name": file_name, "model": s.llm_model, "version": TEMPLATES_VERSION, "fingerprint": current(file_name, segs),
                            "concurrency": s.concurrency, "orchestrator_text_chars": s.orchestrator_text_chars,
@@ -688,8 +680,7 @@ def run_templates(doc: str | None = None, force: bool = False) -> None:
     if saved != list(done):  # rows in an older format, or of PDFs that are gone
         write_jsonl(ROWS, list(done.values()))
     fact_stage.run_each(stale, work, "templates run", name=lambda unit: unit[0])
-    general_questions = [q for row in question_stage.question_rows() for q in row["questions"]]
-    numbers = generation_stats(list(done.values()), general_questions)
+    numbers = generation_stats(list(done.values()))
     llm.console.print(f"  [bold]templates[/] ▸ {numbers['pdfs']} PDFs: {numbers['entries']} entries "
                       f"({sum(numbers['entries_dropped'].values())} dropped by code), {sum(numbers['picks'].values())} picked, "
                       f"{numbers['facts']['kept']} facts and {numbers['questions']['kept']} questions kept; "
@@ -996,7 +987,7 @@ def question_fingerprint(name: str, mat: dict[str, Any], types: dict[str, dict])
     types in full, the limits, the member PDFs and their sections, and the group's facts and candidates (pairs, named
     word lists, absent terms). The model and LLM_CONCURRENCY are recorded on the row, not here."""
     return uid(question_stage.QUESTIONS_VERSION,
-               [QUESTION_PLAN_PROMPT, question_stage.ITEM_WRITER_PROMPT, question_stage.REVIEWER_PROMPT, QUESTION_REPAIR, HINTS, sorted(NO_REPAIR)],
+               [QUESTION_PLAN_PROMPT, question_stage.ITEM_WRITER_PROMPT, question_stage.REVIEWER_PROMPT, QUESTION_REPAIR, HINTS],
                [inspect.getsource(f) for f in Q_BUILDERS], [m.model_json_schema() for m in (question_stage.ItemDrafts, question_stage.Reviews)],
                types, ORCHESTRATOR_SETTINGS, BRIEF_CHARS, QUESTION_PLAN_FACTS, QUESTION_PLAN_PAIRS, PER_FACT, ABSENT_USES, question_stage.PAIR_TERM_FACTS,
                question_stage.PAIR_PARTNERS, name, sorted(set(mat["pdf_of"].values())), [(s["segment_id"], s["title"]) for s in mat["sections"]],

@@ -197,9 +197,8 @@ def test_a_template_question_names_its_subject_and_is_not_a_general_question():
     fact = {"fact_id": "s:tf01", "quote": "A dry floor prevents mastitis.", "subject": "mastitis"}
     kinds = {"direct": {"rules": {"facts": [1, 1]}}}
     q = {"type": "direct", "question": "How can a farmer prevent mastitis?", "answer": "A dry floor prevents mastitis", "fact_ids": ["s:tf01"]}
-    assert template_question_problem(q, {"s:tf01": fact}, kinds, "", set()) is None
-    assert template_question_problem({**q, "question": "How can udder infection be prevented?"}, {"s:tf01": fact}, kinds, "", set()).startswith("doesn't name")
-    assert template_question_problem(q, {"s:tf01": fact}, kinds, "", {"how can a farmer prevent mastitis"}) == "same as a general question"
+    assert template_question_problem(q, {"s:tf01": fact}, kinds, "") is None
+    assert template_question_problem({**q, "question": "How can udder infection be prevented?"}, {"s:tf01": fact}, kinds, "").startswith("doesn't name")
     with pytest.raises(BenchError, match="aren't question types"):
         styles({"x": REPO["animal_care"].model_copy(update={"styles": {"unanswerable": 1}})})  # a type, but not one written from facts
 

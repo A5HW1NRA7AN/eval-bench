@@ -105,15 +105,54 @@ def test_bench_run_end_to_end(book):
     assert "## Baselines" in report and "| keyword search (BM25) | 1 |" in report
     assert "## Strict and lenient" in report and "## Dev and held-out" in report and scored["split"] in ("dev", "held-out")
     assert scored["lenient"]["hit@1"] >= scored["hit@1"] and "strict_lenient" in stats["retrieval"]
-    assert CliRunner().invoke(cli.app, ["testset"]).exit_code == 0
-    testset = json.loads((config.DATA_DIR / "testset.json").read_text())
-    assert testset["test_set"] in report and [i["set"] for i in testset["items"]] == ["general", "template"]
-    assert testset["items"][0]["evidence"][0]["file_name"] == "book.pdf"
-    assert (config.DATA_DIR / "testset.csv").read_text().startswith("uid,question_id,set,type")
+    # bench run wrote one golden set per track, never mixed
+    general_set, template_set = (json.loads(next((config.DATA_DIR / "golden").glob(f"golden-qa_{label}_1pdfs_*.json")).read_text())
+                                 for label in ("general", "templates-animal_care"))
+    assert general_set["golden"]["track"] == "general" and general_set["golden"]["question_set"] in report
+    assert [q["question_id"] for q in general_set["questions"]] == ["book-01:q01"] and "template" not in general_set["questions"][0]
+    assert general_set["questions"][0]["evidence"][0]["pdf"] == "book.pdf" and general_set["questions"][0]["verdict"] == "unreviewed"
+    assert general_set["questions"][0]["fact_uids"] == [general_set["facts"][0]["uid"]] and general_set["golden"]["generation"]["facts"]["kept"] == 1
+    assert template_set["golden"]["templates"] == ["animal_care"] and [q["intent"] for q in template_set["questions"]] == ["prevention"]
+    assert template_set["golden"]["counts"]["by_intent"] == {"animal_care.prevention": 1} and len(template_set["facts"]) == 1
+    csv_text = next((config.DATA_DIR / "golden").glob("golden-qa_general_*.csv")).read_text()
+    assert csv_text.startswith("kind,uid,id,pdf,pages") and "\nfact," in csv_text and "\nquestion," in csv_text
 
     calls = len((config.DATA_DIR / "trace.jsonl").read_text().splitlines())
-    assert CliRunner().invoke(cli.app, ["run"]).exit_code == 0  # a second run resumes: no agent call
+    files = sorted((config.DATA_DIR / "golden").iterdir())
+    assert CliRunner().invoke(cli.app, ["run"]).exit_code == 0  # a second run resumes: no agent call, golden files reused
     assert len((config.DATA_DIR / "trace.jsonl").read_text().splitlines()) == calls
+    assert sorted((config.DATA_DIR / "golden").iterdir()) == files
+
+
+def test_a_golden_set_holds_one_track_carries_verdicts_and_is_never_rewritten(book):
+    assert CliRunner().invoke(cli.app, ["run", "--track", "templates"]).exit_code == 0
+    assert not (config.DATA_DIR / "questions.jsonl").exists()  # the templates track runs no general stage
+    (first,) = (config.DATA_DIR / "golden").glob("golden-qa_templates-animal_care_*.json")
+    golden = json.loads(first.read_text())
+    question, fact = golden["questions"][0], golden["facts"][0]
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["golden", "--track", "templates", "--approved-only"]).exit_code == 1  # nothing approved yet
+    assert runner.invoke(cli.app, ["review", "nosuchuid00", "--verdict", "approved"]).exit_code == 1
+    assert runner.invoke(cli.app, ["review", question["uid"], fact["uid"], "--verdict", "approved", "--note", "checked p1"]).exit_code == 0
+    assert runner.invoke(cli.app, ["golden", "--track", "templates", "--templates", "nosuch"]).exit_code == 1
+    assert runner.invoke(cli.app, ["golden", "--track", "general", "--templates", "animal_care"]).exit_code == 1
+    assert runner.invoke(cli.app, ["golden", "--track", "templates", "--approved-only"]).exit_code == 0
+    approved = [p for p in (config.DATA_DIR / "golden").glob("*.json") if p != first]
+    assert len(approved) == 1 and first.read_text() == json.dumps(golden, indent=1, ensure_ascii=False)  # a new file; the old one untouched
+    kept = json.loads(approved[0].read_text())
+    assert kept["golden"]["approved_only"] and kept["questions"][0]["verdict"] == "approved" and kept["questions"][0]["note"] == "checked p1"
+    assert kept["golden"]["counts"]["verdicts"] == {"approved": 2} and kept["golden"]["question_set"] == golden["golden"]["question_set"]
+    assert runner.invoke(cli.app, ["golden", "--track", "templates", "--approved-only"]).exit_code == 0  # unchanged: reused
+    assert len(list((config.DATA_DIR / "golden").glob("*.json"))) == 2
+    reviews = json.loads((config.DATA_DIR / "reviews.json").read_text())
+    assert reviews[question["uid"]]["text"] == question["question"] and reviews[fact["uid"]]["kind"] == "fact"
+    assert runner.invoke(cli.app, ["review", question["uid"], "--verdict", "clear"]).exit_code == 0
+    assert question["uid"] not in json.loads((config.DATA_DIR / "reviews.json").read_text())
+
+
+def test_golden_csv_cells_never_run_as_formulas():
+    from bench.export import _safe
+    assert _safe("=1+1") == "'=1+1" and _safe("-5 kg") == "'-5 kg" and _safe("5 kg") == "5 kg" and _safe(None) == ""
 
 
 def test_errors_are_one_line_and_the_lock_stops_a_second_writer(book):

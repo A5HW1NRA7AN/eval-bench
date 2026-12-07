@@ -23,8 +23,9 @@ import bench
 from bench import config
 
 STAGES = {"1 Segment": ["segment"], "2 Facts": ["facts"], "3 Questions": ["questions"], "Template questions": ["templates", "run"],
-          "4 Index": ["index"], "5 Evaluate": ["evaluate"], "Run everything": ["run"], "Export workbook": ["export"],
-          "Test set": ["testset"], "Template coverage": ["templates", "coverage"]}
+          "4 Index": ["index"], "5 Evaluate": ["evaluate"], "Run general track": ["run", "--track", "general"],
+          "Run templates track": ["run", "--track", "templates"], "Run both tracks": ["run"], "Export workbook": ["export"],
+          "Template coverage": ["templates", "coverage"]}
 TAKES_DOC = {"facts", "questions", "templates run"}  # commands with --doc
 TAKES_FORCE = {"questions", "templates run"}  # --force from the UI; facts are left out: redoing them restales everything after
 TRACE_TAIL = 500  # agent calls shown, newest first (the trace only grows)
@@ -237,10 +238,26 @@ def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -
             st.code("\n".join(log.read_text(errors="replace").splitlines()[-200:]) or "(starting)", language=None)
 
         tail(config.DATA_DIR / "ui" / log_name)
+    st.subheader("Golden sets")
+    st.write("A golden set holds one track: the general questions, or the questions of the templates you pick, never both. "
+             "Each export is kept in data/golden/; an unchanged set reuses its files.")
+    from bench.templates import templates
+    cols = st.columns([1, 2, 1, 1])
+    track = cols[0].radio("Track", ["general", "templates"], horizontal=True)
+    chosen = cols[1].multiselect("Templates (all switched-on ones if none)", sorted(templates()), disabled=track != "templates")
+    approved = cols[2].checkbox("Approved only", help="Only the facts and questions you approved in review")
+    if cols[3].button("Write golden set", disabled=bool(running), width="stretch"):
+        ok, out = now(["golden", "--track", track, *(["--templates", ",".join(chosen)] if chosen and track == "templates" else []),
+                       *(["--approved-only"] if approved else [])])
+        (st.success if ok else st.error)(out)
+    files = sorted(export.GOLDEN.glob("golden-qa_*"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
+    for path in files:
+        a, b = st.columns([4, 1])
+        a.caption(path.name)
+        b.download_button("Download", path.read_bytes(), file_name=path.name, key=f"dl-{path.name}")
     st.subheader("Downloads")
-    cols = st.columns(4)
-    for col, path, label in ((cols[0], export.WORKBOOK, "Workbook (.xlsx)"), (cols[1], export.TESTSET_JSON, "Test set (.json)"),
-                             (cols[2], export.TESTSET_CSV, "Test set (.csv)"), (cols[3], evaluate.REPORT, "Report (.md)")):
+    cols = st.columns(2)
+    for col, path, label in ((cols[0], export.WORKBOOK, "Workbook (.xlsx)"), (cols[1], evaluate.REPORT, "Report (.md)")):
         if path.exists():
             col.download_button(label, path.read_bytes(), file_name=path.name)
         else:
