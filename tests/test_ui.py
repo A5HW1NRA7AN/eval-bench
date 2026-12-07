@@ -66,3 +66,30 @@ def test_ui_helpers_highlight_safely_and_see_the_lock(isolated):
     trace = config.DATA_DIR / "trace.jsonl"
     trace.write_text("".join(json.dumps({"n": n}) + "\n" for n in range(5)) + '{"n": 5, "cut')  # a line still being written
     assert [r["n"] for r in ui.tail_rows(trace, 3)] == [2, 3, 4]
+
+
+def test_a_scored_question_shows_its_passages_with_the_quote_and_answer_marked(isolated):
+    import json
+
+    from bench import evaluate
+    said = []
+
+    class St:
+        def __getattr__(self, name):
+            if name == "container":
+                from contextlib import nullcontext
+                return lambda **_: nullcontext()
+            return lambda text="", **_: said.append(str(text))
+
+    quote = "Give the calf colostrum within two hours of birth."
+    r = {"golden_answer": "within two hours of birth", "expected": [quote], "answer": "Within two hours.", "outcome": "right",
+         "passages": [{"rank": 1, "text": "Unrelated.", "holds": False}, {"rank": 2, "text": f"Feeding. {quote}", "holds": True, "used": True,
+                                                                           "source": {"pdf": "book.pdf", "pages": [3, 3]}, "score": 0.5}]}
+    ui.question_detail(St(), r)
+    page = "\n".join(said)
+    assert "✅ 2. ● book.pdf p3 · score 0.500" in page and 'class="fact f2 ans"' in page and "Unrelated." in page
+    for name, manifest in (("20261101-old", {"test_set": "x"}), ("20261102-1200-dense", {"name": "dense", "golden": {"track": "templates", "templates": ["a"]}})):
+        (evaluate.RUNS / name).mkdir(parents=True)
+        (evaluate.RUNS / name / "manifest.json").write_text(json.dumps(manifest))
+    assert ui.describe("20261101-old") == "20261101-old (bench evaluate, before golden sets)"
+    assert ui.describe("20261102-1200-dense") == "dense · templates (a) · 20261102-1200"
