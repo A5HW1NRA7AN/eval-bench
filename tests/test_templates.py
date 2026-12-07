@@ -1,4 +1,6 @@
 import json
+import tomllib
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -229,3 +231,76 @@ def test_a_question_may_name_its_subject_by_one_of_its_words():
     assert mentions("JOHNE’S DISEASE", "What are the signs of Johne's disease in cattle?")
     assert not mentions("Aflatoxins", "What are the two main stages of mycotoxin control?")
     assert not mentions("DYSTOCIA", "When do I need to call the vet during a difficult birth?")
+
+
+@pytest.fixture
+def folders(tmp_path, monkeypatch):
+    """Empty templates/final/ and templates/drafts/ folders for the test, so the repo's templates are never written."""
+    from bench import orchestrator, templates
+    final, drafts = tmp_path / "final", tmp_path / "drafts"
+    final.mkdir()
+    drafts.mkdir()
+    for module in (templates, orchestrator):
+        monkeypatch.setattr(module, "TEMPLATES_DIR", final)
+        monkeypatch.setattr(module, "DRAFTS_DIR", drafts)
+    return final, drafts
+
+
+CARE_TOML = (Path(__file__).parents[1] / "templates" / "final" / "animal_care.toml").read_text()
+
+
+def test_the_toml_writer_round_trips_and_a_draft_is_checked_saved_finalised_and_revised(folders):
+    from bench import templates
+    final, drafts = folders
+    data = {"description": 'A "quoted" kind of note.', "signals": ["fever"], "min_density": 2.5, "styles": {"direct": 1},
+            "intents": {"symptoms": {"kind": "figure", "description": "Signs.", "cues": ["fever"], "shape": ["age"], "examples": ["When?"],
+                                     "enabled": False}}}
+    assert tomllib.loads(templates.to_toml(data, "Drafted.\nReview it.")) == data
+    with pytest.raises(BenchError, match="lower-case"):
+        templates.save_draft("Bad Name", CARE_TOML)
+    with pytest.raises(BenchError, match="intents.symptoms"):
+        templates.save_draft("care", CARE_TOML.replace('kind = "explanation"', 'kind = "story"', 1))
+    templates.save_draft("care", CARE_TOML + "# my note\n")
+    assert (drafts / "care.toml").read_text().endswith("# my note\n") and templates.templates() == {}  # drafts never run
+    assert templates.drafts() == ["care"]
+    templates.finalise("care")
+    assert list(templates.templates()) == ["care"] and templates.drafts() == []
+    templates.revise("care")
+    with pytest.raises(BenchError, match="already exists"):
+        templates.revise("care")
+    (drafts / "care.toml").write_text(CARE_TOML.replace('shape = ["age", "interval"]', 'shape = ["nonsense"]'))
+    with pytest.raises(BenchError, match="shape"):
+        templates.finalise("care")  # an invalid draft is never finalised
+    assert (final / "care.toml").read_text() == CARE_TOML + "# my note\n"
+
+
+def test_an_agent_drafts_a_template_keeping_only_cues_the_pdf_uses_and_never_overwrites(folders, agents, monkeypatch):
+    from bench import orchestrator, templates
+    _, drafts = folders
+    text = "Mastitis, an udder infection, spreads in wet sheds. Keep the floor dry. Treat with antibiotics only as the veterinarian says."
+    monkeypatch.setattr(orchestrator, "load_segments", lambda: [{"segment_id": "book-01", "file_name": "book.pdf", "title": "Udder health",
+                                                                  "headings": [], "use_for_questions": True, "text": text, "pages": [1, 1]}])
+    agents(lambda system, prompt: {"description": "An udder-health advisory.", "subject": "the condition, e.g. mastitis",
+                                   "signals": ["mastitis", "udder", "rocket"], "guidance": "Skip the history of dairying.",
+                                   "intents": [{"name": "Spread And Cause", "kind": "explanation", "description": "How it spreads.",
+                                                "cues": ["spread", "zebra"], "shape": [], "examples": ["How does {subject} spread?"], "guidance": ""},
+                                               {"name": "treatment", "kind": "figure", "description": "The treatment.", "cues": ["treat"],
+                                                "shape": ["nonsense"], "examples": ["How is {subject} treated?"], "guidance": "Name the medicine."}]})
+    path, notes = orchestrator.draft_template("udder", "book")
+    draft = templates.parse(path.read_text())
+    assert draft.signals == ["mastitis", "udder"] and draft.guidance == "Skip the history of dairying."  # "rocket" isn't in the PDF
+    assert draft.intents["spread_and_cause"].cues == ["spread"] and draft.intents["treatment"].kind == "explanation"
+    assert any("no known shape" in n for n in notes) and path.read_text().startswith("# Drafted by an agent from book.pdf")
+    with pytest.raises(BenchError, match="already exists"):
+        orchestrator.draft_template("udder", "book")
+    assert templates.drafts() == ["udder"]
+
+
+def test_a_switch_may_name_a_draft(isolated, folders):
+    from bench import checks, templates
+    final, drafts = folders
+    (final / "animal_care.toml").write_text(CARE_TOML)
+    (drafts / "feeding.toml").write_text(CARE_TOML)
+    templates.save_topics({"switches": {"feeding": False, "nosuch": True}, "sections": {}, "groups": {}})
+    (_, ok, detail), = [c for c in checks.check_templates() if c[0].startswith("data/topics.json")]
+    assert not ok and detail == "nosuch"  # the draft's switch is fine; an unknown name isn't

@@ -23,6 +23,7 @@ from bench.orchestrator import (
     read,
     validate,
 )
+from bench.segments import sentences
 from bench.templates import styles
 from bench.templates import templates as load_templates
 
@@ -180,12 +181,43 @@ def test_a_pdf_with_failed_calls_is_redone_and_rows_of_pdfs_that_are_gone_are_dr
         orchestrator.todo(done, "nothing-like-this", False, lambda name, segs: "fp", lambda row, segs: True)
 
 
+CARE = {"book-01": {"templates": ["animal_care"], "by": "orchestrator"}}  # the PDF's categorisation: it uses animal_care only
+
+
 def test_the_fingerprint_changes_with_the_inputs_and_only_then(monkeypatch):
     segs, kinds = [_segment()], styles(REPO)
-    base = fingerprint(segs, REPO, NO_TOPICS, kinds)
-    assert fingerprint([_segment()], REPO, NO_TOPICS, kinds) == base
-    assert fingerprint([_segment(text=TEXT + " More.")], REPO, NO_TOPICS, kinds) != base
-    assert fingerprint(segs, REPO, {"switches": {"animal_care.symptoms": False}, "sections": {}}, kinds) != base
-    assert fingerprint(segs, REPO, {"switches": {}, "sections": {"book-01": ["animal_care"]}}, kinds) != base
+    base = fingerprint(segs, REPO, NO_TOPICS, kinds, CARE)
+    assert fingerprint([_segment()], REPO, NO_TOPICS, kinds, CARE) == base
+    assert fingerprint([_segment(text=TEXT + " More.")], REPO, NO_TOPICS, kinds, CARE) != base
+    assert fingerprint(segs, REPO, {"switches": {"animal_care.symptoms": False}, "sections": {}}, kinds, CARE) != base
+    assert fingerprint(segs, REPO, {"switches": {}, "sections": {"book-01": ["animal_care"]}}, kinds, CARE) != base
     monkeypatch.setattr(orchestrator, "PLAN_PROMPT", orchestrator.PLAN_PROMPT + " Changed.")
-    assert fingerprint(segs, REPO, NO_TOPICS, kinds) != base
+    assert fingerprint(segs, REPO, NO_TOPICS, kinds, CARE) != base
+
+
+def test_editing_one_template_restales_only_the_pdfs_that_use_it_unless_categorising_sees_the_edit():
+    segs, kinds = [_segment()], styles(REPO)
+    base = fingerprint(segs, REPO, NO_TOPICS, kinds, CARE)
+
+    def edited(name, **change):
+        return {**REPO, name: REPO[name].model_copy(update=change)}
+
+    scheme = REPO["govt_scheme"]
+    cues = {**scheme.intents, "benefit": scheme.intents["benefit"].model_copy(update={"cues": ["subsidy", "grant"]})}
+    assert fingerprint(segs, edited("govt_scheme", intents=cues), NO_TOPICS, kinds, CARE) == base  # unused here: same row
+    assert fingerprint(segs, edited("govt_scheme", guidance="Skip budget tables."), NO_TOPICS, kinds, CARE) == base
+    assert fingerprint(segs, edited("govt_scheme", description="A scheme leaflet."), NO_TOPICS, kinds, CARE) != base  # categorising reads it
+    assert fingerprint(segs, edited("animal_care", guidance="Prefer what a farmer can do."), NO_TOPICS, kinds, CARE) != base  # used here
+
+
+def test_guidance_reaches_the_prompts_only_when_given():
+    tmpl = REPO["animal_care"]
+    part = {"heading": "Udder health", "context": "", "start": 0, "end": len(TEXT)}
+    plain = orchestrator.reader_prompt(_segment(), tmpl, ["prevention"], part, sentences(TEXT))
+    assert "GUIDANCE" not in plain and "Guidance" not in plain
+    steered = tmpl.model_copy(update={"guidance": "Skip history.", "intents": {**tmpl.intents, "prevention": tmpl.intents["prevention"].model_copy(
+        update={"guidance": "Name the practice."})}})
+    prompt = orchestrator.reader_prompt(_segment(), steered, ["prevention"], part, sentences(TEXT))
+    assert "GUIDANCE: Skip history.\nINTENTS:" in prompt and "(Guidance: Name the practice.)" in prompt
+    assert "GUIDANCE" not in orchestrator.writer_prompt(_segment(), tmpl, {}, [], 1)
+    assert "GUIDANCE: Skip history." in orchestrator.writer_prompt(_segment(), steered, {}, [], 1)

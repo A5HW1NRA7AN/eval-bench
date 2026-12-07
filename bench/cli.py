@@ -174,7 +174,8 @@ def check(stage: str = typer.Argument(None, help="segment, facts, questions or t
         raise typer.Exit(1)
 
 
-templates_app = typer.Typer(no_args_is_help=True, help="Topic templates: what users ask about one kind of document (templates/).")
+templates_app = typer.Typer(no_args_is_help=True, help="Topic templates: what users ask about one kind of document. Runs use "
+                                                        "templates/final/; drafts (templates/drafts/) are reviewed, then finalised.")
 app.add_typer(templates_app, name="templates")
 
 
@@ -202,11 +203,13 @@ def templates_list() -> None:
         templates,
     )
 
+    from bench.templates import drafts
+
     tmpls, topics, saved = templates(), load_topics(), categorised(pdf_rows())
     for name, t in tmpls.items():
         intents = ", ".join(i if is_on(topics, name, t, i) else f"{i} (off)" for i in t.intents)
         typer.echo(f"{name} [{'on' if is_on(topics, name, t) else 'off'}]: {intents}")
-    typer.echo("")
+    typer.echo(f"drafts (not used by runs): {', '.join(drafts()) or 'none'}\n")
     for segment in (s for s in load_segments() if s["use_for_questions"]):
         names, by = assigned(segment, tmpls, topics, saved)
         typer.echo(f"  {segment['segment_id']}: {', '.join(names) or '-'} ({by})")
@@ -235,6 +238,52 @@ def templates_assign(section: str = typer.Argument(..., help="A section id, or p
             topics["sections"][sid] = chosen
     save_topics(topics)
     typer.echo(f"{len(matched)} section(s): {'categorised by the orchestrator' if names == 'auto' else ', '.join(chosen) or 'no template'}")
+
+
+@templates_app.command("draft")
+@_command(writes=True)
+def templates_draft(name: str = typer.Argument(..., help="The new template's name: lower-case letters, digits and _"),
+                    doc: str = typer.Option(..., help="PDFs whose file name contains this text (several: a kind of document)")) -> None:
+    """An agent drafts a template from PDFs -> templates/drafts/<name>.toml, for you to review and finalise. Code keeps the
+    cue words and signals the PDFs use; a draft is never overwritten and never used by a run."""
+    from bench.orchestrator import draft_template
+
+    path, notes = draft_template(name, doc)
+    typer.echo(f"drafted {path.relative_to(config.ROOT)}" + "".join(f"\n  - {n}" for n in notes)
+               + f"\nReview it (the UI's Templates tab, or any editor), then: bench templates finalise {name}")
+
+
+@templates_app.command("save")
+@_command()
+def templates_save(name: str = typer.Argument(..., help="The template's name"),
+                   source: str = typer.Argument("-", help="A TOML file, or - to read it from standard input")) -> None:
+    """Check a template and save it as a draft (templates/drafts/<name>.toml), your text and comments as given."""
+    import sys
+    from pathlib import Path
+
+    from bench.templates import save_draft
+
+    text = sys.stdin.read() if source == "-" else Path(source).read_text()
+    typer.echo(f"saved {save_draft(name, text).relative_to(config.ROOT)}")
+
+
+@templates_app.command("revise")
+@_command()
+def templates_revise(name: str) -> None:
+    """Copy a final template into templates/drafts/ to change it; the final one stays in use until you finalise."""
+    from bench.templates import revise
+
+    typer.echo(f"copied to {revise(name).relative_to(config.ROOT)}: edit it, then bench templates finalise {name}")
+
+
+@templates_app.command("finalise")
+@_command(writes=True)
+def templates_finalise(name: str) -> None:
+    """Check a draft and move it to templates/final/, where runs use it. The PDFs it applies to are redone by the next
+    `bench templates run`."""
+    from bench.templates import finalise
+
+    typer.echo(f"finalised {finalise(name).relative_to(config.ROOT)}; run `bench templates run` to use it")
 
 
 def _switch(name: str, intent: str | None, on: bool) -> None:

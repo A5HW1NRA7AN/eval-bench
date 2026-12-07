@@ -31,6 +31,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections import Counter, defaultdict
+from datetime import date
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -47,31 +48,41 @@ from bench.config import (
     question_types,
     settings,
 )
-from bench.pdf import PAGES, read_jsonl, write_jsonl
+from bench.pdf import PAGES, read_jsonl, write_jsonl, write_text
 from bench.segments import heading_path, load_segments, page_at, parts, sentences
 from bench.templates import (
     CUE_BEFORE,
+    DRAFTS_DIR,
+    NAME,
     ROWS,
     SUBJECT_BEFORE,
+    TEMPLATES_DIR,
     TEMPLATES_VERSION,
+    Intent,
     Template,
     active,
     by_rules,
+    checked,
+    drafts,
     cue_pattern,
     inputs,
     is_on,
     load_topics,
     names,
     near,
+    parse,
     pdf_rows,
     row_problems,
     scores,
     subject_window,
     template_fact_problem,
     template_question_problem,
+    templates,
+    to_toml,
 )
 from bench.verify import (
     NUMBER,
+    SHAPES,
     evidence_text,
     plain,
     question_problem,
@@ -265,11 +276,21 @@ def categorise(segments: list[dict[str, Any]], tmpls: dict[str, Template], topic
     return sections, views
 
 
+def guidance_line(tmpl: Template) -> str:
+    """The template's guidance as a prompt line, or nothing: prompts without guidance stay as they were."""
+    return f"GUIDANCE: {tmpl.guidance}\n" if tmpl.guidance else ""
+
+
+def guided(intent: Intent) -> str:
+    """An intent's guidance after its description, or nothing."""
+    return f" (Guidance: {intent.guidance})" if intent.guidance else ""
+
+
 def reader_prompt(segment: dict[str, Any], tmpl: Template, intents: list[str], part: dict[str, Any],
                   inside: list[dict[str, Any]]) -> str:
-    listed = "\n".join(f"- {n}: {tmpl.intents[n].description}" for n in intents)
+    listed = "\n".join(f"- {n}: {tmpl.intents[n].description}{guided(tmpl.intents[n])}" for n in intents)
     context = f"CONTEXT (end of the previous part, for understanding only):\n{part['context']}\n\n" if part["context"] else ""
-    return (f"DOCUMENT TYPE: {tmpl.description}\nSUBJECT: {tmpl.subject or 'what the passage is about'}\nINTENTS:\n{listed}\n\n"
+    return (f"DOCUMENT TYPE: {tmpl.description}\nSUBJECT: {tmpl.subject or 'what the passage is about'}\n{guidance_line(tmpl)}INTENTS:\n{listed}\n\n"
             f"SECTION: {part['heading']}\n\n{context}TEXT:\n{fact_stage.paragraph_listing(inside, segment['text'])}")
 
 
@@ -319,7 +340,7 @@ def read(segments: list[dict[str, Any]], on: dict[str, dict[str, list[str]]], tm
 def plan_prompt(stem: str, tmpl: Template, pack: list[tuple[str, dict[str, Any], list[dict[str, Any]]]],
                 budget: int) -> tuple[str, bool]:
     """The plan input for some sections' entries, and whether their full text fits the model's budget (then it's in)."""
-    listed = "\n".join(f"- {n}: {i.description}" for n, i in tmpl.intents.items())
+    listed = "\n".join(f"- {n}: {i.description}{guided(i)}" for n, i in tmpl.intents.items())
     lines = []
     for short, segment, mine in pack:
         pages = f"pages {segment['pages'][0]}-{segment['pages'][-1]}" if segment["pages"] else "no pages"
@@ -328,7 +349,7 @@ def plan_prompt(stem: str, tmpl: Template, pack: list[tuple[str, dict[str, Any],
     text = "\n\n".join(f"== {short} {s['title']} ==\n{fact_stage.paragraph_listing(sentences(s['text']), s['text'])}"
                        for short, s, _ in pack)
     fits = len(text) <= budget
-    return (f"DOCUMENT: {stem}\nDOCUMENT TYPE: {tmpl.description}\nINTENTS:\n{listed}\n\nENTRIES:\n" + "\n".join(lines)
+    return (f"DOCUMENT: {stem}\nDOCUMENT TYPE: {tmpl.description}\n{guidance_line(tmpl)}INTENTS:\n{listed}\n\nENTRIES:\n" + "\n".join(lines)
             + (f"\n\nTEXT:\n{text}" if fits else "")), fits
 
 
@@ -410,9 +431,12 @@ def extract(picks: list[dict[str, Any]], segments: dict[str, dict[str, Any]], tm
     units = {sid: sentences(s["text"]) for sid, s in segments.items()}
     jobs, asked = [], []
     for p in picks:
-        segment, intent = segments[p["segment_id"]], tmpls[p["template"]].intents[p["intent"]]
+        segment, tmpl = segments[p["segment_id"]], tmpls[p["template"]]
+        intent = tmpl.intents[p["intent"]]
         chosen = [u for u in units[p["segment_id"]] if u["id"].split(".")[0] in p["paragraphs"]]
-        topic = fact_stage.Topic(topic=f"{intent.description} Subject: {p['pick']['subject']}.", kind=intent.kind, paragraphs=p["paragraphs"])
+        steer = " ".join(g for g in (tmpl.guidance, intent.guidance) if g)
+        topic = fact_stage.Topic(topic=f"{intent.description} Subject: {p['pick']['subject']}." + (f" Guidance: {steer}" if steer else ""),
+                                 kind=intent.kind, paragraphs=p["paragraphs"])
         others = [f"{o['intent']}: {o['pick']['subject']}" for o in picks
                   if o is not p and o["segment_id"] == p["segment_id"] and set(o["paragraphs"]) & set(p["paragraphs"])]
         prompt = fact_stage.extractor_prompt(heading_path(segment, page_at(segment, chosen[0]["start"])), topic, chosen,
@@ -457,7 +481,7 @@ def audit_facts(found: list[dict[str, Any]], segments: dict[str, dict[str, Any]]
 
 def writer_prompt(segment: dict[str, Any], tmpl: Template, facts: dict[str, dict], drafts: list[dict[str, Any]], limit: int) -> str:
     memory = "\n".join(f"- [{q['type']}, {', '.join(q['fact_ids'])}] {q['question']}" for q in drafts) or "(none yet)"
-    return (f"SECTION: {segment['title']}\nDOCUMENT TYPE: {tmpl.description}\n\n{WRITER_NOTE}\n\nQUESTIONS ALREADY WRITTEN:\n"
+    return (f"SECTION: {segment['title']}\nDOCUMENT TYPE: {tmpl.description}\n{guidance_line(tmpl)}\n{WRITER_NOTE}\n\nQUESTIONS ALREADY WRITTEN:\n"
             f"{memory}\n\nWrite at most {limit} question{'s' if limit != 1 else ''}.\n\nFACTS:\n{question_stage.listing(facts)}")
 
 
@@ -557,21 +581,28 @@ def write_questions(kept: list[dict[str, Any]], segments: dict[str, dict[str, An
 # wording or rules redoes the rows.
 BUILDERS = (fact_stage.paragraph_listing, fact_stage.extractor_prompt, fact_stage.review_prompt, fact_stage.apply_reviews,
             fact_stage.with_header, question_stage.listing, question_stage.review_prompt, question_stage.apply_reviews,
-            question_stage.finish, map_lines, categorise_prompt, categories_schema, reader_prompt, reader_schema, entry_line,
-            plan_prompt, writer_prompt, told_why, repair_prompt, settle)
+            question_stage.finish, map_lines, categorise_prompt, categories_schema, guidance_line, guided, reader_prompt, reader_schema,
+            entry_line, plan_prompt, writer_prompt, told_why, repair_prompt, settle)
 
 
-def fingerprint(segments: list[dict[str, Any]], tmpls: dict[str, Template], topics: dict[str, Any], kinds: dict[str, dict]) -> str:
-    """Everything that made a PDF's row: the prompts, their builders and the schemas, the switched-on templates and
-    intents, the styles' definitions, the limits, and each section's text, headings, title and override. The model
-    and the settings that follow it (LLM_CONCURRENCY, ORCHESTRATOR_TEXT_CHARS) are recorded on the row, not here."""
+def fingerprint(segments: list[dict[str, Any]], tmpls: dict[str, Template], topics: dict[str, Any], kinds: dict[str, dict],
+                sections: dict[str, dict[str, Any]]) -> str:
+    """Everything that made a PDF's row: the prompts, their builders and the schemas, what categorising reads of every
+    switched-on template (its description, its intents' descriptions, its signals and thresholds), the full content of
+    the templates its sections use (`sections`, the PDF's categorisation) with their switched-on intents, the styles'
+    definitions, the limits, and each section's text, headings, title and override. So editing one template redoes only
+    the PDFs that use it, unless the edit changes what categorising reads. The model and the settings that follow it
+    (LLM_CONCURRENCY, ORCHESTRATOR_TEXT_CHARS) are recorded on the row, not here."""
+    shown = {n: [t.description, [i.description for i in t.intents.values()], t.signals, t.min_density, t.min_numbers_per_word]
+             for n, t in tmpls.items() if is_on(topics, n, t)}
+    used = {n for c in sections.values() for n in c["templates"]}
     on = {n: t.model_dump(exclude={"intents", "enabled"}) | {"intents": {i: t.intents[i].model_dump() for i in t.intents if is_on(topics, n, t, i)}}
-          for n, t in tmpls.items() if is_on(topics, n, t)}
+          for n, t in tmpls.items() if n in shown and n in used}
     told = {n: {k: t[k] for k in ("prompt", "rules", "review")} for n, t in kinds.items()}
     schemas = [m.model_json_schema() for m in (Plan, fact_stage.Pointers, fact_stage.Reviews, question_stage.Drafts, question_stage.Reviews)]
     texts = [CATEGORISE_PROMPT, READER_PROMPT, PLAN_PROMPT, EXTRACTOR_PROMPT, fact_stage.REVIEWER_PROMPT, question_stage.WRITER_PROMPT,
              question_stage.REVIEWER_PROMPT, WRITER_NOTE, QUESTION_REPAIR, HINTS]
-    return uid(TEMPLATES_VERSION, texts, [inspect.getsource(f) for f in BUILDERS], schemas, on, told, ORCHESTRATOR_SETTINGS,
+    return uid(TEMPLATES_VERSION, texts, [inspect.getsource(f) for f in BUILDERS], schemas, shown, on, told, ORCHESTRATOR_SETTINGS,
                PART_CHARS, MAP_CHARS, PLAN_ENTRIES, MAP_OPENING, READ_PER_INTENT, BRIEF_CHARS, CUE_BEFORE, SUBJECT_BEFORE,
                Path(segments[0]["file_name"]).stem,
                [(s["segment_id"], fact_stage.text_hash(s["text"]), s["headings"], s["title"], topics["sections"].get(s["segment_id"]))
@@ -651,7 +682,7 @@ def run_templates(doc: str | None = None, force: bool = False) -> None:
     planner = llm.agent(Plan, PLAN_PROMPT)
 
     def current(name: str, segs: list[dict[str, Any]]) -> str:
-        return fingerprint(segs, tmpls, topics, kinds)
+        return fingerprint(segs, tmpls, topics, kinds, done[name]["sections"] if name in done else {})
 
     def valid(row: dict[str, Any], segs: list[dict[str, Any]]) -> bool:
         return not row_problems(row, {s["segment_id"]: s for s in segs}, tmpls, kinds, corpus)
@@ -666,7 +697,7 @@ def run_templates(doc: str | None = None, force: bool = False) -> None:
         kept, rejected_facts = audit_facts(found, by_id, tmpls, fact_reviewer, failed)
         questions, rejected = write_questions(kept, by_id, tmpls, kinds, writers, question_reviewer, corpus, failed)
         s = settings()
-        done[file_name] = {"file_name": file_name, "model": s.llm_model, "version": TEMPLATES_VERSION, "fingerprint": current(file_name, segs),
+        done[file_name] = {"file_name": file_name, "model": s.llm_model, "version": TEMPLATES_VERSION, "fingerprint": fingerprint(segs, tmpls, topics, kinds, sections),
                            "concurrency": s.concurrency, "orchestrator_text_chars": s.orchestrator_text_chars,
                            "calls": dict(llm.CALLS - before), "failed_calls": failed, "categorise_views": views,
                            "sections": sections, "entries": entries, "plans": plans, "facts": kept,
@@ -689,6 +720,111 @@ def run_templates(doc: str | None = None, force: bool = False) -> None:
                       f"{numbers['calls_per_kept_question']} calls per kept question"
                       + (f"; [yellow]{numbers['failed_calls']} calls gave no readable answer and are retried on the next run[/]"
                          if numbers["failed_calls"] else ""))
+
+
+# Template drafts (`bench templates draft`): an agent drafts a template from PDFs, for people to review and finalise.
+
+DRAFT_PROMPT = f"""You draft a topic template for a search benchmark: what farmers and advisors ask about one kind of \
+document, so agents can find those facts in such documents and write questions about them. You see a MAP of the \
+documents (their sections, headings and opening lines) and, when it fits, their TEXT, and the templates that exist \
+(final ones and drafts under review). The template's NAME says what it should be about: draft the template for that \
+kind of content, as these documents and others like them state it.
+Write:
+- description: the kind of document in one sentence, general enough for any document of its kind (not these titles);
+- subject: what a question is about, with an example, e.g. "the disease or condition, e.g. Foot and Mouth Disease (FMD)";
+- signals: 6-12 plain words that are frequent in this kind of document;
+- guidance: one or two sentences telling the agents what to look for and what to skip (e.g. history, acknowledgements);
+- intents: 4-8 things people ask about this kind of content. Together they cover what the documents say about it that \
+people would ask; they don't overlap each other or an existing template. Each intent has:
+  - name: lower-case words joined by _, e.g. vaccination_schedule;
+  - kind: figure (the answer is a value: a dose, an age, a price, a share) or explanation (a procedure, list, comparison or rule);
+  - description: what the question asks, in one sentence;
+  - cues: 3-8 plain words, or starts of words, written where the intent is stated ("vaccin" matches vaccine and vaccination);
+  - shape: for a figure only, its answer's shapes, from: {", ".join(SHAPES)};
+  - examples: 1-2 questions a farmer would ask, with {{subject}} where the subject goes;
+  - guidance: what to look for or skip for this intent, or empty."""
+
+
+class DraftIntent(BaseModel):
+    name: str
+    kind: Literal["figure", "explanation"]
+    description: str
+    cues: list[str]
+    shape: list[str]
+    examples: list[str]
+    guidance: str
+
+
+class Draft(BaseModel):
+    description: str
+    subject: str
+    signals: list[str]
+    guidance: str
+    intents: list[DraftIntent]  # a list, not a dict keyed by name: strict JSON schemas need fixed keys
+
+
+def draft_prompt(name: str, segments: list[dict[str, Any]], tmpls: dict[str, Template], others: dict[str, Template]) -> str:
+    """The drafter's input: the name, the existing templates (final, and drafts under review), a map of the PDFs' sections,
+    and their text when it fits."""
+    existing = "\n".join(f"- {n}{' (draft)' if n in others else ''}: {t.description} Intents: {', '.join(t.intents)}"
+                         for n, t in {**tmpls, **others}.items()) or "(none)"
+    shorts = [(f"s{n}", s) for n, s in enumerate(segments, start=1)]
+    text = "\n\n".join(f"== {short} {s['title']} ==\n{s['text']}" for short, s in shorts)
+    fits = len(text) <= settings().orchestrator_text_chars
+    return (f"NAME: {name}\nDOCUMENTS: {', '.join(sorted({s['file_name'] for s in segments}))}\n\nEXISTING TEMPLATES:\n{existing}\n\nMAP:\n"
+            + "\n".join(map_lines(short, s, tmpls) for short, s in shorts) + (f"\n\nTEXT:\n{text}" if fits else ""))
+
+
+def draft_template(name: str, doc: str) -> tuple[Path, list[str]]:
+    """An agent drafts a template from the PDFs whose file name contains `doc` -> templates/drafts/<name>.toml. Code
+    keeps the cue words and signals those PDFs use and the known shapes; what it changed, and what still needs your
+    hand, comes back as notes. A draft is never overwritten, and never used by a run until it is finalised."""
+    path = DRAFTS_DIR / f"{name}.toml"
+    if not NAME.match(name):
+        raise BenchError(f"{name!r}: a template's name is lower-case letters, digits and _, starting with a letter")
+    if path.exists():
+        raise BenchError(f"templates/drafts/{name}.toml already exists: edit it, or delete it first")
+    if (TEMPLATES_DIR / f"{name}.toml").exists():
+        raise BenchError(f"{name} is a final template: change it with `bench templates revise {name}`")
+    segments = [s for s in load_segments() if s["use_for_questions"] and doc.lower() in s["file_name"].lower()]
+    if not segments:
+        raise BenchError(f"--doc {doc!r} matches no PDF with sections used for questions")
+    tmpls, others = templates(), {}
+    for n in drafts():  # drafts under review count as existing, so the new one doesn't repeat them
+        try:
+            others[n] = parse((DRAFTS_DIR / f"{n}.toml").read_text(), n)
+        except BenchError:
+            pass  # a draft that doesn't parse yet can't be shown
+    out = llm.call("template drafter", llm.agent(Draft, DRAFT_PROMPT), draft_prompt(name, segments, tmpls, others), f"{name} from {doc}",
+                   model_settings=ORCHESTRATOR_SETTINGS)
+    text, notes, intents = "\n".join(s["text"] for s in segments), [], {}
+    for i in out.intents:
+        key = re.sub(r"[^a-z0-9]+", "_", i.name.lower()).strip("_")
+        key = key if key[:1].isalpha() else f"intent_{key}"
+        if key in intents:
+            notes.append(f"intents.{key} was given twice: kept the first")
+            continue
+        cues = [c for c in i.cues if c.strip() and cue_pattern([c]).search(text)]
+        if not cues:
+            notes.append(f"intents.{key}: none of its cues ({', '.join(i.cues)}) occur in the PDFs: rewrite them")
+        shape, kind = [x for x in i.shape if x in SHAPES], i.kind
+        if kind == "figure" and not shape:
+            notes.append(f"intents.{key}: a figure with no known shape, so made an explanation")
+            kind = "explanation"
+        intents[key] = {"kind": kind, "description": i.description, "cues": cues or [c for c in i.cues if c.strip()],
+                        **({"shape": shape} if kind == "figure" else {}), "examples": i.examples, **({"guidance": i.guidance} if i.guidance else {})}
+    signals = [w for w in out.signals if w.strip() and cue_pattern([w]).search(text)] or out.signals
+    template = {"description": out.description, **({"subject": out.subject} if out.subject else {}), "signals": signals,
+                **({"guidance": out.guidance} if out.guidance else {}), "intents": intents}
+    pdfs = ", ".join(sorted({s["file_name"] for s in segments}))
+    toml_text = to_toml(template, f"Drafted by an agent from {pdfs} on {date.today().isoformat()}.\n"
+                                  f"Review every intent, cue and example, then: bench templates finalise {name}")
+    try:
+        checked(name, toml_text)
+    except BenchError as exc:
+        notes.append(f"not valid yet, fix before finalising: {exc}")
+    write_text(path, toml_text)
+    return path, notes
 
 
 # General questions (`bench questions`): per group of PDFs, the orchestrator plans which question each fact or pair gets.

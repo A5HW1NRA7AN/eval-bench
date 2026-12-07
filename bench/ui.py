@@ -15,6 +15,7 @@ import shlex
 import signal
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -92,10 +93,10 @@ def start(args: list[str], provider: str) -> Path:
     return log
 
 
-def now(args: list[str]) -> tuple[bool, str]:
-    """Run a quick `bench <args>` (a settings change, a score) and wait: (ok, its output)."""
+def now(args: list[str], text: str | None = None) -> tuple[bool, str]:
+    """Run a quick `bench <args>` (a settings change, a score, a template save with `text` on its input) and wait: (ok, its output)."""
     done = subprocess.run([sys.executable, "-m", "bench", *args], cwd=config.ROOT, env=env(os.environ.get("LLM_PROVIDER", "ollama")),
-                          capture_output=True, text=True, timeout=300, check=False)
+                          input=text, capture_output=True, text=True, timeout=300, check=False)
     return done.returncode == 0, (done.stdout + done.stderr).strip()
 
 
@@ -192,8 +193,8 @@ def main() -> None:
     def rows(path: Path) -> list[dict[str, Any]]:
         return rows_at(str(path), path.stat().st_mtime if path.exists() else 0.0)
 
-    tabs = st.tabs(["Overview", "Pipeline", "PDFs", "Explore", "Results", "Configure", "Agent calls", "Compare"])
-    for tab, page in zip(tabs, (overview, pipeline, pdfs, explore, results, configure, agent_calls, compare)):
+    tabs = st.tabs(["Overview", "Pipeline", "PDFs", "Explore", "Templates", "Results", "Configure", "Agent calls", "Compare"])
+    for tab, page in zip(tabs, (overview, pipeline, pdfs, explore, templates_tab, results, configure, agent_calls, compare)):
         with tab:
             page(st, rows, running=running, provider=provider)
 
@@ -368,20 +369,89 @@ def results(st: Any, rows: Any, **_: Any) -> None:
             (st.success if p.get("holds") else st.write)(f"{head}: {' '.join(p.get('text', '').split())[:500]}")
 
 
-def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
+FIELDS = """| Field | What it does | Who reads it |
+|---|---|---|
+| `description` | the kind of document | the orchestrator (categorising, planning), readers, writers |
+| `subject` | what a question is about, with an example | readers |
+| `signals`, `min_density` | words frequent in this kind of document | the orchestrator's map, and the fallback rule |
+| `guidance` | what to look for and what to skip (template or intent) | readers, the plan, the extractor; writers for the template's |
+| `styles` | which question types to write, and how many per fact | which writers run |
+| intent `description` | what the question asks | the orchestrator, readers, the extractor |
+| intent `kind`, `shape` | a value (figure, with its answer shape) or an explanation | the extractor; the audit checks the shape |
+| intent `cues` | words written where the intent is stated | the audit only (code): a fact needs one near its quote |
+| intent `examples` | questions a farmer would ask, with `{subject}` | writers |"""
+
+
+def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -> None:
     import pandas as pd
 
-    from bench import questions, segments, templates
+    from bench import segments, templates
+    st.write("A template tells the agents what to find in one kind of document and what to ask about it. Runs use the "
+             "**final** templates (templates/final/); **drafts** (templates/drafts/) are written by the agent or by you, reviewed "
+             "here, and finalised when ready.")
+    with st.expander("What each field steers"):
+        st.markdown(FIELDS)
     try:
-        tmpls, topics = templates.templates(), templates.load_topics()
+        tmpls, topics, made = templates.templates(), templates.load_topics(), templates.pdf_rows()
     except config.BenchError as exc:
         st.error(str(exc))
         return
+    numbers = {n: Counter() for n in tmpls}
+    for r in made:
+        for c in r["sections"].values():
+            for n in c["templates"]:
+                if n in numbers:
+                    numbers[n]["sections"] += 1
+        for field, label in (("facts", "facts"), ("questions", "questions"), ("rejected_facts", "rejected"), ("rejected", "rejected")):
+            for x in r[field]:
+                if x.get("template") in numbers:
+                    numbers[x["template"]][label] += 1
+    st.dataframe(pd.DataFrame([{"template": n, "on": templates.is_on(topics, n, t), "intents": len(t.intents),
+                                "sections": numbers[n]["sections"], "facts": numbers[n]["facts"], "questions": numbers[n]["questions"],
+                                "rejected by the audit": numbers[n]["rejected"]} for n, t in tmpls.items()]
+                              + [{"template": f"{n} (draft)"} for n in templates.drafts()]), hide_index=True, width="stretch")
+    st.caption("Generation numbers only: a template is judged on what it finds and keeps, never on how a search does on its questions.")
 
-    def change(args: list[str]) -> None:
-        st.session_state["said"] = now(args)
+    def change(args: list[str], text: str | None = None) -> None:
+        st.session_state["said-t"] = now(args, text)
 
-    st.subheader("Templates and intents")
+    st.subheader("Edit")
+    files = [("final", n) for n in tmpls] + [("draft", n) for n in templates.drafts()]
+    if files:
+        label = st.selectbox("Template", [f"{kind}: {n}" for kind, n in files])
+        kind, name = label.split(": ")
+        path = (templates.TEMPLATES_DIR if kind == "final" else templates.DRAFTS_DIR) / f"{name}.toml"
+        text = st.text_area("TOML", path.read_text(), height=480, key=f"edit-{label}", disabled=kind == "final",
+                            help="A final template is read-only here: Revise copies it to drafts, where you edit it.")
+        try:
+            parsed = templates.parse(text, name)
+            st.success(f"Valid: {len(parsed.intents)} intents ({', '.join(parsed.intents)})")
+        except config.BenchError as exc:
+            st.error(str(exc))
+        cols = st.columns(3)
+        if kind == "draft":
+            if cols[0].button("Save draft", disabled=bool(running)):
+                change(["templates", "save", name, "-"], text)
+            if cols[1].button("Finalise: runs use it", disabled=bool(running)):
+                change(["templates", "finalise", name])
+                st.rerun()
+        elif cols[0].button("Revise: copy to drafts", disabled=bool(running) or name in templates.drafts()):
+            change(["templates", "revise", name])
+            st.rerun()
+    if said := st.session_state.pop("said-t", None):
+        (st.success if said[0] else st.error)(said[1] or "done")
+
+    st.subheader("Draft a template from PDFs")
+    st.caption("An agent reads the PDFs' sections (and their text, when it fits the model's budget) and the final templates, and "
+               "drafts a new template. Code keeps only the cue words and signals the PDFs use. Review it above, then finalise.")
+    cols = st.columns([2, 3, 1])
+    new_name = cols[0].text_input("New template's name", placeholder="e.g. breeding")
+    doc = cols[1].selectbox("From PDFs whose name contains", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))])
+    if cols[2].button("Draft it", disabled=bool(running) or not new_name or not doc):
+        st.session_state["log"] = str(start(["templates", "draft", new_name, "--doc", doc], provider))
+        st.info("Drafting in the background: its log is in the Pipeline tab. It appears above when done.")
+
+    st.subheader("Switches")
     st.caption("Switches apply to this workspace (data/topics.json). The next Template questions run redoes what they affect.")
     for tname, t in tmpls.items():
         on = templates.is_on(topics, tname, t)
@@ -407,6 +477,17 @@ def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
             change(["templates", "assign", sid, ",".join(names) or "none"])
         if current is not None and cols[2].button("Let the orchestrator decide", disabled=bool(running)):
             change(["templates", "assign", sid, "auto"])
+
+
+def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
+    import pandas as pd
+
+    from bench import questions, templates
+    topics = templates.load_topics()
+
+    def change(args: list[str]) -> None:
+        st.session_state["said"] = now(args)
+
     st.subheader("Groups of PDFs for multi-hop questions")
     st.caption("Facts of PDFs in one group may be paired across PDFs; a PDF in no group is paired only within itself.")
     if topics["groups"]:
