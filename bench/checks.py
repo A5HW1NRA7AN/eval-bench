@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from bench.config import PDF_DIR, BenchError, question_types
-from bench.evaluate import REPORT, RESULTS
 from bench.facts import FACTS, fact_budget
 from bench.facts import fingerprint as facts_fingerprint
 from bench.orchestrator import fingerprint as template_fingerprint
@@ -22,7 +21,6 @@ from bench.segments import INGEST, SEGMENTS
 from bench.templates import categorised, load_topics, pdf_rows, row_problems, templates
 from bench.templates import current_questions as current_template_questions
 from bench.templates import inputs as template_inputs
-from bench.testbed import CHUNKS, COLLECTION, qdrant
 from bench.verify import find, kept_fact_problem, question_problem, reason_group
 
 Check = tuple[str, bool, str]
@@ -141,40 +139,6 @@ def check_questions() -> list[Check]:
     ]
 
 
-def check_index() -> list[Check]:
-    """Test bed: chunks cover each segment's text exactly, and Qdrant holds every chunk."""
-    if not CHUNKS.exists():
-        return _missing(CHUNKS, "index")
-    chunks, segments = read_jsonl(CHUNKS), read_jsonl(SEGMENTS, missing_ok=True)
-    by_segment: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for c in chunks:
-        by_segment[c["segment_id"]].append(c)
-    gaps = [s["segment_id"] for s in segments
-            if "".join(c["text"] for c in sorted(by_segment[s["segment_id"]], key=lambda c: c["start"])) != s["text"]]
-    try:
-        points = qdrant().count(COLLECTION, exact=True).count
-    except Exception:  # Qdrant not running
-        points = None
-    return [
-        ("chunks cover every segment's text exactly", not gaps, f"{len(chunks)} chunks" + (f"; out of step: {gaps[:3]}" if gaps else "")),
-        ("Qdrant holds every chunk", points == len(chunks),
-         f"{points} points in {COLLECTION}" if points is not None else "Qdrant is not reachable: docker compose up -d"),
-    ]
-
-
-def check_evaluate() -> list[Check]:
-    """Results: exactly the current questions (matched by content id, so stale results can't pass), and a report."""
-    if not RESULTS.exists():
-        return _missing(RESULTS, "evaluate")
-    scored = [r["uid"] for r in read_jsonl(RESULTS)]
-    current = [q["uid"] for r in question_rows() for q in r["questions"]] + [q["uid"] for q in current_template_questions()]
-    gone = set(scored) - set(current)
-    return [("every current question is scored", set(scored) == set(current) and REPORT.exists(),
-             f"{len(set(scored) & set(current))} of {len(set(current))} current questions scored"
-             + (f"; {len(gone)} results are for questions that no longer exist" if gone else "")
-             + f"; report {'written' if REPORT.exists() else 'missing'}")]
-
-
 def check_templates() -> list[Check]:
     """Templates: every file in templates/ is valid, and the overrides in data/topics.json name known sections and templates."""
     try:
@@ -214,8 +178,7 @@ def check_templates() -> list[Check]:
     ]
 
 
-STAGES = {"segment": check_segment, "facts": check_facts, "questions": check_questions, "templates": check_templates, "index": check_index,
-          "evaluate": check_evaluate}
+STAGES = {"segment": check_segment, "facts": check_facts, "questions": check_questions, "templates": check_templates}
 
 
 def all_checks(stages: list[str] | None = None) -> dict[str, list[Check]]:

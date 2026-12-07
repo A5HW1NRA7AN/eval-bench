@@ -1,11 +1,18 @@
-"""Search the test bed with every verified question and score where its evidence lands.
+"""Score a search system or a chatbot against a golden set by the text it returned (`bench score`), and compare two
+scorings (`bench compare`). No index of ours and no judging is needed.
 
-Gold chunks are the chunks that overlap a question's verified quotes (same segment offsets), so no
-fuzzy matching or LLM judging is needed. Unanswerable questions have no evidence; they are reported apart,
-by how confident the search was. Questions are never dropped because of these results.
-
-Each run is kept in data/runs/<run>/: the facts, questions and results it scored (with every question's top
-RANKED chunks), the report, a manifest of what was run and stats.json (generation and retrieval numbers).
+A results file (JSONL) has one line per question: {"uid", "passages": [text, or {"text", "source", "score"}, ...]
+best first, "answer": the system's answer (optional), "used": 1-based ranks of the passages the answer came from
+(optional)}.
+- A passage **holds the answer** when it holds an evidence quote (all of it, or a run of WINDOW of its words) and one
+  of the answer's spans, compared word by word: case, punctuation, thousands separators and table layout don't count.
+- An answer is **right** when it holds every span of the golden answer. Rewording counts as wrong, so this is a lower
+  bound.
+- A chatbot's answer falls in one of four OUTCOMES, by whether it is right and whether it came from a passage that
+  holds the answer; an unanswerable question should be declined.
+Every answerable question of the golden set is scored; one with no line is a miss. Each scoring is kept in
+data/runs/<run>-<name>/: the scored rows, the report, manifest.json and stats.json. Questions are never kept, dropped
+or changed because of these results.
 """
 
 from __future__ import annotations
@@ -13,7 +20,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import shutil
 import statistics
 import subprocess
 from collections import Counter, defaultdict
@@ -22,53 +28,20 @@ from pathlib import Path
 from typing import Any
 
 from bench import llm
-from bench.config import DATA_DIR, ROOT, BenchError, question_types, settings
-from bench.facts import FACTS
-from bench.orchestrator import generation_stats, question_stats
-from bench.pdf import PAGES, read_jsonl, write_jsonl, write_text
-from bench.questions import QUESTIONS, question_rows
-from bench.templates import ROWS as TEMPLATE_ROWS
-from bench.templates import current_questions, pdf_rows
-from bench.testbed import (
-    CHUNK_CHARS,
-    COLLECTION,
-    Keyword,
-    embed,
-    fuse,
-    load_chunks,
-    qdrant,
-    search,
-)
-from bench.verify import find, pattern, reason_group, uid
+from bench.config import DATA_DIR, ROOT, BenchError
+from bench.pdf import read_jsonl, write_jsonl, write_text
+from bench.verify import uid
 
 KS = (1, 3, 5, 10)
-RANKED = 100  # chunks kept per question, so later metrics need no new search
-METHODS = {"dense": "embedding search (bge-m3, the test bed)", "bm25": "keyword search (BM25)",
-           "hybrid": "hybrid (BM25 + embeddings, reciprocal rank fusion)"}
-REPORT = DATA_DIR / "report.md"
-RESULTS = DATA_DIR / "results.jsonl"
+METRICS = [f"hit@{n}" for n in KS] + ["rr"]
 RUNS = DATA_DIR / "runs"
 SMALL = 30  # groups with fewer questions are marked: their scores move a lot from run to run
-LENIENT_WORDS = 5  # an answer span of at least this many words, found verbatim elsewhere, also counts (lenient score)
 HELD_OUT = 5  # one section in this many is held out, with all its questions: tune a search system on dev only
-WINDOW = 10  # words: a passage another system returns holds a quote if it holds a run of this many of its words
-
-
-def gold_chunks(question: dict[str, Any], chunks: dict[str, list[dict[str, Any]]]) -> list[set[str]]:
-    """For each piece of the question's evidence, the chunks of its segment that overlap the quote."""
-    return [{c["chunk_id"] for c in chunks[ev["segment_id"]] if c["start"] < ev["end"] and c["end"] > ev["start"]}
-            for ev in question["evidence"]]
-
-
-def lenient_gold(question: dict[str, Any], strict: list[set[str]], chunks: list[dict[str, Any]]) -> list[set[str]]:
-    """Strict gold plus, per evidence piece, every chunk in the library that holds its quote verbatim or one of its
-    answer spans of at least LENIENT_WORDS words: the same fact stated in another passage. A regex match, no judging."""
-    spans = [p.strip() for p in question.get("answer", "").split(";") if len(p.split()) >= LENIENT_WORDS]
-    gold = []
-    for ev, own in zip(question["evidence"], strict):
-        needles = [pattern(ev["quote"])] + [pattern(a) for a in spans if find(a, ev["quote"])]
-        gold.append(own | {c["chunk_id"] for c in chunks if any(n.search(c["text"]) for n in needles)})
-    return gold
+WINDOW = 10  # words: a returned passage holds a quote if it holds a run of this many of its words
+KEPT = 10  # passages kept per scored question (and any the answer used), for the drill-down
+OUTCOMES = ("right, from a passage that holds the answer", "right, but not from such a passage",
+            "wrong, though a passage holding the answer was returned", "wrong, and no passage held the answer")
+RULE = "containment"  # how a passage is matched; runs scored before 2026-12 matched chunks by position instead
 
 
 def split_of(question: dict[str, Any]) -> str:
@@ -79,38 +52,39 @@ def split_of(question: dict[str, Any]) -> str:
 
 
 def words_of(text: str) -> str:
-    """The text's words and numbers in lower case, between single spaces: case, punctuation, line breaks and table
-    pipes don't count when matching another system's text."""
-    return " " + " ".join(re.findall(r"\w+(?:[.,]\d+)*", text.lower())) + " "
+    """The text's words and numbers in lower case, between single spaces: case, punctuation, line breaks, table pipes
+    and thousands separators (1,500 and 1,50,000) don't count, and a number joined to its unit is split (10kg)."""
+    text = re.sub(r"(?<=\d),(?=\d{2,3}\b)", "", text.lower())
+    text = re.sub(r"(?<=\d)(?=[a-z])", " ", text)
+    return " " + " ".join(re.findall(r"\w+(?:\.\d+)*", text)) + " "
 
 
 def holds(passage: str, quote: str) -> bool:
-    """Whether a passage another system returned holds the quote: all of it, or a run of WINDOW of its words (a
-    passage cut elsewhere than our chunks may hold only part of a long quote), the last run included."""
+    """Whether a returned passage holds the quote: all of it, or a run of WINDOW of its words (a passage cut elsewhere
+    than our sections may hold only part of a long quote), the last run included."""
     words, text = words_of(quote).split(), words_of(passage)
     last = max(len(words) - WINDOW, 0)
     return any(f" {' '.join(words[i : i + WINDOW])} " in text for i in sorted({*range(0, last + 1, WINDOW // 2), last}))
 
 
-def check_evidence(question: dict[str, Any], texts: dict[str, str]) -> None:
-    """Stop if an evidence quote is no longer at its position in the indexed text: an earlier stage was re-run."""
-    for ev in question["evidence"]:
-        if find(ev["quote"], texts.get(ev["segment_id"], "")[ev["start"] : ev["end"]]) is None:
-            raise BenchError(f"{question['question_id']}: its evidence no longer matches the indexed text; "
-                             "re-run the stages after the one you changed (segment, facts, questions, index)")
+def spans_of(answer: str | None) -> list[str]:
+    """The golden answer's spans ("; " joins several), normalised as words_of does."""
+    return [w for p in (answer or "").split(";") if (w := words_of(p).strip())]
 
 
-def score(ranked: list[str], gold: list[set[str]]) -> dict[str, Any]:
-    """First gold rank, hit@k and reciprocal rank; for multi-fact questions also whether every fact was found."""
-    any_gold = set().union(*gold)
-    first = next((rank for rank, cid in enumerate(ranked, start=1) if cid in any_gold), None)
-    result: dict[str, Any] = {"first_rank": first, "rr": 1 / first if first else 0.0}
-    result.update({f"hit@{k}": float(first is not None and first <= k) for k in KS})
-    result["all_facts@10"] = float(all(set(ranked[:10]) & g for g in gold))
-    return result
+def holds_answer(text: str, question: dict[str, Any], spans: list[str]) -> bool:
+    """A passage holds the answer: an evidence quote and, when the answer has spans, one of them."""
+    return any(holds(text, ev["quote"]) for ev in question["evidence"]) and (not spans or any(f" {s} " in words_of(text) for s in spans))
 
 
-METRICS = [f"hit@{n}" for n in KS] + ["rr"]
+def answer_right(answer: str, spans: list[str]) -> bool:
+    """Every span of the golden answer is in the system's answer, word for word (a lower bound: rewording fails)."""
+    return bool(spans) and all(f" {s} " in words_of(answer) for s in spans)
+
+
+def declined(answer: str, decline: str) -> bool:
+    """The answer says it doesn't know: it holds one of the decline phrases (several are joined by |)."""
+    return any((p := words_of(phrase).strip()) and f" {p} " in words_of(answer) for phrase in decline.split("|"))
 
 
 def summary(results: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -147,31 +121,11 @@ def test_set_id(questions: list[dict[str, Any]]) -> str:
     return uid(sorted(q.get("uid", "") for q in questions))
 
 
-def strict_lenient(answerable: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Per type, hit@1, hit@10 and rr scored strictly and leniently, and how many questions lenient gold widened."""
-    out = []
-    for name, rows in [("all", answerable), *sorted(groupby(answerable, "type").items())]:
-        loose = [r["lenient"] for r in rows if "lenient" in r] or rows
-        out.append({"type": name, "n": len(rows), **{f"{m} {k}": sum(r[m] for r in src) / len(src)
-                                                   for m in ("hit@1", "hit@10", "rr") for k, src in (("strict", rows), ("lenient", loose))},
-                    "found only leniently@10": sum(bool(r.get("lenient", {}).get("hit@10")) and not r["hit@10"] for r in rows)})
-    return out
-
-
 def groupby(rows: list[dict[str, Any]], key: str) -> dict[str, list[dict[str, Any]]]:
     groups: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         groups[r.get(key, "?")].append(r)
     return groups
-
-
-def by_method(answerable: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One summary row per search method over the same questions: the test bed, then the baselines."""
-    rows = []
-    for method, name in METHODS.items():
-        scored = answerable if method == "dense" else [r["baselines"][method] for r in answerable]
-        rows.append({"method": name, "n": len(scored), **{m: sum(r[m] for r in scored) / len(scored) for m in METRICS}})
-    return with_intervals(rows)
 
 
 def _git() -> str:
@@ -185,193 +139,173 @@ def _git() -> str:
     return head.stdout.strip() + ("+changes" if dirty.stdout.strip() else "")
 
 
-def stats(fact_rows: list[dict[str, Any]], question_rows: list[dict[str, Any]], results: list[dict[str, Any]]) -> dict[str, Any]:
-    """The run's numbers: what the audit kept and rejected (by rule), the AI flags, and the scores with intervals."""
-    def counts(rows: list[dict[str, Any]], field: str, by: str | None) -> dict[str, Any]:
-        items = [x for r in rows for x in r[field]]
-        if by is None:
-            return dict(Counter(reason_group(x["reason"]) for x in items).most_common()) if field == "rejected" else {"n": len(items)}
-        groups: dict[str, list[dict]] = defaultdict(list)
-        for x in items:
-            groups[x.get(by, "?")].append(x)
-        return {k: dict(Counter(reason_group(x["reason"]) for x in v).most_common()) if field == "rejected" else len(v)
-                for k, v in sorted(groups.items())}
-
-    flagged = lambda rows, field: sum(x.get("review", {}).get("verdict") == "flag" for r in rows for x in r[field])
-    answerable = [r for r in results if r["answerable"]]
-    return {
-        "facts": {"sections": len(fact_rows), "kept": counts(fact_rows, "facts", None)["n"],
-                  "rejected": counts(fact_rows, "rejected", None), "ai_flags": flagged(fact_rows, "facts")},
-        "questions": {"kept": counts(question_rows, "questions", "type"), "rejected": counts(question_rows, "rejected", "type"),
-                      "ai_flags": flagged(question_rows, "questions")},
-        "retrieval": {"by_type": with_intervals(summary(answerable, "type")),
-                      "by_document": with_intervals(summary(answerable, "document")),
-                      "by_method": by_method(answerable), "strict_lenient": strict_lenient(answerable),
-                      "by_split": with_intervals(summary(answerable, "split"))},
-    }
-
-
-def save_run(questions: list[dict[str, Any]], question_rows: list[dict[str, Any]], results: list[dict[str, Any]],
-             topical: list[dict[str, Any]], templated: list[dict[str, Any]]) -> Path:
-    """Keep this run: its inputs, results and report, a manifest and stats.json, in data/runs/<run>/."""
-    folder = RUNS / llm.RUN_ID
-    folder.mkdir(parents=True, exist_ok=True)
-    for path in (FACTS, QUESTIONS, TEMPLATE_ROWS, RESULTS, REPORT):
-        if path.exists():
-            shutil.copy2(path, folder / path.name)
-    pages, template_rows = read_jsonl(PAGES), pdf_rows()
-    manifest = {
-        "run": llm.RUN_ID, "time": datetime.now().isoformat(timespec="seconds"), "code": _git(),
-        "test_set": test_set_id(questions), "questions": len(questions),
-        "template_test_set": test_set_id(topical) if topical else None, "template_questions": len(topical),
-        "question_models": sorted({row["model"] for row in question_rows}),
-        "template_models": sorted({row["model"] for row in template_rows}),
-        "template_settings": sorted({(row["concurrency"], row["orchestrator_text_chars"]) for row in template_rows}),  # (LLM_CONCURRENCY, ORCHESTRATOR_TEXT_CHARS)
-        "test_bed": {"collection": COLLECTION, "embed_model": settings().embed_model, "chunk_chars": CHUNK_CHARS,
-                     "ranked": RANKED},
-        "pdfs": sorted({(p["file_name"], p["doc_id"]) for p in pages}),
-        "question_types": {name: t["count"] for name, t in question_types().items()},
-    }
-    write_text(folder / "manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
-    numbers = stats(read_jsonl(FACTS), question_rows, results)
-    numbers["questions"]["generation"] = question_stats(question_rows)
-    if template_rows:
-        numbers["templates"] = {"generation": generation_stats(template_rows)}
-    if templated:
-        numbers["templates"]["retrieval"] = {"by_intent": with_intervals(summary(templated, "intent")), "by_method": by_method(templated)}
-    write_text(folder / "stats.json", json.dumps(numbers, indent=1, ensure_ascii=False))
-    return folder
-
-
 def _table(rows: list[dict[str, Any]]) -> list[str]:
     head = list(rows[0])
     lines = ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
     return lines + ["| " + " | ".join(f"{v:.2f}" if isinstance(v, float) else str(v) for v in row.values()) + " |" for row in rows]
 
 
-def unanswerable_lines(answerable: list[dict[str, Any]], unanswerable: list[dict[str, Any]]) -> list[str]:
-    """How sure the search was of its top result for questions the library can't answer, against the answerable
-    ones: a search that is as sure about both can't tell a farmer when it has no answer."""
-    if not unanswerable or not answerable:
-        return []
-    median = statistics.median(r["top_score"] for r in answerable)
-    confident = sum(r["top_score"] >= median for r in unanswerable)
-    return ["## Unanswerable questions", "",
-            f"{len(unanswerable)} questions the library can't answer. Median top-1 score: "
-            f"{statistics.median(r['top_score'] for r in unanswerable):.3f}, against {median:.3f} for answerable questions. "
-            f"{confident} of {len(unanswerable)} ({confident / len(unanswerable):.0%}) score at least that median, "
-            "where the search looks as sure of having no answer as of a real one.", ""]
+def load_golden(path: Path) -> dict[str, Any]:
+    """A golden set written by `bench golden`."""
+    if not path.exists():
+        raise BenchError(f"{path} not found")
+    golden = json.loads(path.read_text())
+    if not isinstance(golden, dict) or "golden" not in golden or "questions" not in golden:
+        raise BenchError(f"{path.name} is not a golden set (write one with `bench golden`)")
+    return golden
 
 
-def run_evaluate() -> None:
-    rows = question_rows()  # rows in an older format are left out: `bench questions` redoes them
-    general = [q for row in rows for q in row["questions"]]
-    topical = current_questions()  # template questions, scored and reported apart from the general ones
-    questions = general + topical
-    chunks = load_chunks()
-    by_id = {c["chunk_id"]: c for c in chunks}
-    chunks_by_segment: dict[str, list[dict]] = defaultdict(list)
-    for c in chunks:
-        chunks_by_segment[c["segment_id"]].append(c)
-    by_segment_file = {c["segment_id"]: c["file_name"] for c in chunks}
-    if not questions:
-        raise BenchError("no verified questions: run `bench facts` and `bench questions` first")
-    # chunks cover their segment exactly, so joined they are the indexed segment text
-    texts = {sid: "".join(c["text"] for c in sorted(cs, key=lambda c: c["start"])) for sid, cs in chunks_by_segment.items()}
-    for q in questions:
-        check_evidence(q, texts)
+def passages_of(line: dict[str, Any]) -> list[dict[str, Any]]:
+    """A line's passages as dicts {text, source, score}; plain-text passages (older files) are accepted."""
+    return [p if isinstance(p, dict) else {"text": p} for p in line.get("passages", [])]
 
-    client, vectors, keyword = qdrant(), embed([q["question"] for q in questions]), Keyword(chunks)
-    results = []
-    for q, vector in zip(questions, vectors):
-        hits = search(client, vector, RANKED)
-        found = {"ranked": hits, "top_score": hits[0][1] if hits else 0.0}
-        if q["evidence"]:
-            gold = gold_chunks(q, chunks_by_segment)
-            words = keyword.search(q["question"], RANKED)
-            found |= score([cid for cid, _ in hits], gold)
-            found["lenient"] = score([cid for cid, _ in hits], lenient_gold(q, gold, chunks))
-            found["baselines"] = {"bm25": score([cid for cid, _ in words], gold),
-                                  "hybrid": score([cid for cid, _ in fuse(hits, words, k=RANKED)], gold)}
-        document = by_segment_file.get(q["evidence"][0]["segment_id"], "?") if q["evidence"] else "none"
-        results.append({"question_id": q["question_id"], "uid": q.get("uid"), "type": q["type"], "document": document,
-                        **({"template": q["template"], "intent": f"{q['template']}.{q['intent']}"} if "template" in q else {}),
-                        "question": q["question"], "answerable": bool(q["evidence"]), "split": split_of(q),
-                        "expected": [ev["quote"] for ev in q["evidence"]], **found})
-    write_jsonl(RESULTS, results)
-    templated = [r for r in results if "template" in r and r["answerable"]]
-    results = [r for r in results if "template" not in r]  # from here on: the general questions
-    questions = general
-    answerable = [r for r in results if r["answerable"]]
 
-    models = ", ".join(f"`{m}`" for m in sorted({row["model"] for row in rows}))
-    lines = [
-        "# Search benchmark report", "",
-        f"Test bed: local Qdrant `{COLLECTION}`, embeddings `{settings().embed_model}`; questions written by {models} "
-        f"and verified by the regex audit; test set `{test_set_id(questions)}`. Hit@k: a chunk overlapping the "
-        "question's evidence quote is in the top k. rr: 1 / rank of the first such chunk in the top 100 (MRR when averaged). "
-        f"95%: Wilson interval; groups with fewer than {SMALL} questions are marked n<{SMALL}.", "",
-        *_table(with_intervals(summary(answerable, "type"))), "",
-        "By the document holding the evidence:", "",
-        *_table(with_intervals(summary(answerable, "document"))), "",
-        "## Strict and lenient", "",
-        ("Strict (the headline): only the passage a question was written from counts. Lenient: a chunk elsewhere in the "
-         f"library that holds the same quote, or an answer span of at least {LENIENT_WORDS} words, counts too (regex, no "
-         "judging), since a fact stated twice is found either way."), "",
-        *_table(strict_lenient(answerable)), "",
-        "## Dev and held-out", "",
-        (f"One section in {HELD_OUT} is held out with every question that touches it, so no dev question shares a passage "
-         "with a held-out one. Tune a search system on dev; report held-out."), "",
-        *_table(with_intervals(summary(answerable, "split"))), "",
-        "## Baselines", "",
-        "The same questions searched three ways over the same chunks: the embedding search above, keyword search "
-        "(BM25) and a hybrid of the two (reciprocal rank fusion). Gold chunks and scoring are the same for all three.", "",
-        *_table(by_method(answerable)), "",
-    ]
-    if empty := sorted(set(question_types()) - {q["type"] for q in questions}):
-        lines += [f"Switched-on types with no kept question: {', '.join(empty)}.", ""]
-    flagged = [r for r, q in zip(results, questions) if q.get("review", {}).get("verdict") == "flag" and r["answerable"]]
-    if flagged:
-        lines += [f"{len(flagged)} answerable questions carry an AI reviewer flag (AI verdict; the regex audit kept them). "
-                  f"hit@10 for them: {sum(r['hit@10'] for r in flagged) / len(flagged):.2f}; for the rest: "
-                  f"{sum(r['hit@10'] for r in answerable if r not in flagged) / max(len(answerable) - len(flagged), 1):.2f}.", ""]
-    multi = [r for r in answerable if len(r["expected"]) > 1]
+def score_question(q: dict[str, Any], line: dict[str, Any] | None, track: str, decline: str) -> dict[str, Any]:
+    """One golden question scored against its line of the results file (None: the system returned nothing)."""
+    passages, spans = passages_of(line or {}), spans_of(q.get("answer"))
+    used = [n for n in (line or {}).get("used", []) if isinstance(n, int) and 1 <= n <= len(passages)]
+    held = [q["answerable"] and holds_answer(p.get("text", ""), q, spans) for p in passages]
+    first = next((n for n, h in enumerate(held, start=1) if h), None)
+    row: dict[str, Any] = {
+        "uid": q["uid"], "question_id": q["question_id"], "type": q["type"], "split": q.get("split") or split_of(q), "set": track,
+        **({"template": q["template"], "intent": f"{q['template']}.{q['intent']}"} if q.get("template") else {}),
+        "question": q["question"], "golden_answer": q.get("answer"), "answerable": q["answerable"],
+        "pdf": q["evidence"][0]["pdf"] if q["evidence"] else "none", "expected": [ev["quote"] for ev in q["evidence"]],
+        "has_line": line is not None, "first_rank": first, "rr": 1 / first if first else 0.0,
+        **{f"hit@{k}": float(first is not None and first <= k) for k in KS},
+        "passages": [{"rank": n, **p, "holds": h, "used": n in used} for n, (p, h) in enumerate(zip(passages, held), start=1)
+                     if n <= KEPT or n in used]}
+    if len(q["evidence"]) > 1:
+        row["all_facts@10"] = float(all(any(holds(p.get("text", ""), ev["quote"]) for p in passages[:10]) for ev in q["evidence"]))
+    if passages and all(isinstance(p.get("score"), (int, float)) for p in passages):
+        row["top_score"] = passages[0]["score"]
+    if line is not None and "answer" in line:
+        answer = str(line["answer"] or "")
+        row |= {"answer": answer, "used": used}
+        if q["answerable"]:
+            right = answer_right(answer, spans)
+            grounded = any(held[n - 1] for n in used) if "used" in line else first is not None
+            row |= {"answer_right": right, "outcome": OUTCOMES[0 if right and grounded else 1 if right else 2 if first else 3]}
+        else:
+            row["declined"] = declined(answer, decline)
+    return row
+
+
+def score_results(results: Path, golden_path: Path, name: str = "", decline: str = "") -> Path:
+    """Score a results file against a golden set; keep the scoring in data/runs/<run>-<name>/ and return the folder."""
+    golden = load_golden(golden_path)
+    header, questions = golden["golden"], golden["questions"]
+    if not results.exists():
+        raise BenchError(f"{results} not found")
+    raw = read_jsonl(results)
+    seen = Counter(line.get("uid") for line in raw)
+    if repeated := sorted(u for u, n in seen.items() if n > 1):
+        raise BenchError(f"{results.name}: a uid appears more than once ({', '.join(map(str, repeated[:3]))}); give one line per question")
+    lines = {line.get("uid"): line for line in raw}
+    known = {q["uid"] for q in questions}
+    if not lines.keys() & known:
+        raise BenchError(f"{results.name}: no line matches a question of {golden_path.name} by uid")
+    scored = [score_question(q, lines.get(q["uid"]), header["track"], decline) for q in questions]
+    label = re.sub(r"[^\w.-]+", "-", name or results.stem).strip("-")
+    folder = RUNS / f"{llm.RUN_ID}-{label}"
+    report = report_lines(scored, header, results, label, decline, len(lines.keys() - known))
+    stats = {"retrieval": retrieval_tables([r for r in scored if r["answerable"]]),
+             "answers": {"outcomes": dict(Counter(r["outcome"] for r in scored if "outcome" in r)),
+                         "declined": sum(bool(r.get("declined")) for r in scored), "unanswerable_answered": sum("declined" in r for r in scored)}}
+    manifest = {"run": folder.name, "name": label, "time": datetime.now().isoformat(timespec="seconds"), "code": _git(),
+                "golden": {k: header.get(k) for k in ("id", "name", "track", "templates", "question_set")} | {"file": golden_path.name},
+                "results_file": results.name, "lines": len(lines), "questions": len(scored),
+                "scoring": {"rule": RULE, "window": WINDOW, "decline": decline or None}}
+    write_jsonl(folder / "results.jsonl", scored)
+    write_text(folder / "report.md", "\n".join(report))
+    write_text(folder / "manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
+    write_text(folder / "stats.json", json.dumps(stats, indent=1, ensure_ascii=False))
+    return folder
+
+
+def retrieval_tables(answerable: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The retrieval tables: by type, PDF, split and (templates track) intent."""
+    out = {key: with_intervals(summary(answerable, key)) for key in ("type", "pdf", "split")}
+    if any("intent" in r for r in answerable):
+        out["intent"] = with_intervals(summary(answerable, "intent"))
+    return out
+
+
+def report_lines(scored: list[dict[str, Any]], header: dict[str, Any], results: Path, label: str, decline: str, unknown: int) -> list[str]:
+    """The scoring report, in plain words beside each table."""
+    answerable = [r for r in scored if r["answerable"]]
+    unanswerable = [r for r in scored if not r["answerable"]]
+    lines = [f"# {label}: scored against {header['name']}", "",
+             f"- Results: `{results.name}`; golden set `{header['id']}` ({header['track']} track"
+             + (f": {', '.join(header['templates'])}" if header.get("templates") else "") + f"), {len(scored)} questions.",
+             f"- {sum(r['has_line'] for r in answerable)} of {len(answerable)} answerable questions have a line in the results; "
+             "a question with no line counts as a miss." + (f" {unknown} lines with a uid not in the golden set were skipped." if unknown else ""),
+             f"- A passage holds the answer when it holds the evidence quote (or a run of {WINDOW} of its words) and a span of the "
+             "golden answer, word for word; case, punctuation and table layout don't count.", ""]
+    if not answerable:
+        return lines + ["No answerable questions to score."]
+    tables = retrieval_tables(answerable)
+    lines += ["## Finding the passage that holds the answer", "",
+              "hit@k: the share of questions where a passage holding the answer is among the first k returned (hit@5 = 0.90 "
+              "means 9 questions in 10). rr: 1 / the rank of the first such passage, 0 if none (MRR when averaged). 95%: the "
+              f"range the true rate likely lies in (Wilson interval); groups under {SMALL} questions are marked.", "",
+              *_table(tables["type"]), "", "By the PDF holding the evidence:", "", *_table(tables["pdf"]), "",
+              f"By split (one section in {HELD_OUT} is held out with every question touching it: tune on dev, report held-out):", "",
+              *_table(tables["split"]), ""]
+    if "intent" in tables:
+        lines += ["By template intent:", "", *_table(tables["intent"]), ""]
+    multi = [r for r in answerable if "all_facts@10" in r]
     if multi:
         lines += [f"Questions with several facts that found every fact in the top 10: {sum(r['all_facts@10'] for r in multi):.0f} of {len(multi)}.", ""]
-    lines += unanswerable_lines(answerable, [r for r in results if not r["answerable"]])
-    if templated:
-        lines += ["## Topic templates", "",
-                  f"{len(templated)} questions aimed at the intents of each section's templates (test set "
-                  f"`{test_set_id(topical)}`), written and audited apart from the general questions above. Per intent:", "",
-                  *_table(with_intervals(summary(templated, "intent"))), "",
-                  "The template questions searched three ways:", "", *_table(by_method(templated)), ""]
+    answered = [r for r in answerable if "outcome" in r]
+    if answered:
+        counts = Counter(r["outcome"] for r in answered)
+        lines += ["## Answers", "",
+                  "An answer is right when it holds every part of the golden answer, word for word. This is a lower bound: a "
+                  "correct answer in other words (\"every six months\" for \"once in 6 months\") counts as wrong.", "",
+                  *_table([{"outcome": o, "n": counts[o], "share": counts[o] / len(answered)} for o in OUTCOMES]), "",
+                  *_table([{"type": t, "n": len(rs), "right": sum(r["answer_right"] for r in rs) / len(rs)}
+                           for t, rs in [("all", answered), *sorted(groupby(answered, "type").items())]]), ""]
+    if unanswerable:
+        lines += ["## Unanswerable questions", ""]
+        replied = [r for r in unanswerable if "declined" in r]
+        if replied:
+            lines += [f"{sum(r['declined'] for r in replied)} of {len(replied)} were declined (\"{decline}\"); the rest were answered anyway:", ""]
+            lines += [f"- {r['question']} → {r['answer'][:160]}" for r in replied if not r["declined"]][:40] + [""]
+        elif all("top_score" in r for r in answerable + unanswerable):
+            median = statistics.median(r["top_score"] for r in answerable)
+            confident = sum(r["top_score"] >= median for r in unanswerable)
+            lines += [f"{len(unanswerable)} questions the library can't answer. Median top score: "
+                      f"{statistics.median(r['top_score'] for r in unanswerable):.3f}, against {median:.3f} for answerable questions; "
+                      f"{confident} of {len(unanswerable)} score at least that median, where the search looks as sure of having no answer "
+                      "as of a real one.", ""]
     misses = [r for r in answerable if r["first_rank"] is None or r["first_rank"] > 10]
-    lines += [f"## Misses: {len(misses)} of {len(answerable)} questions had no answer chunk in the top 10", ""]
-    for r in misses:
-        lines += [f"### {r['question_id']} ({r['type']})", f"- Question: {r['question']}"]
-        lines += [f"- Expected: \"{quote}\"" for quote in r["expected"]]
-        lines += [f"  {n}. {score_:.3f} {by_id[cid]['file_name']} p{by_id[cid]['pages'][0]}: {' '.join(by_id[cid]['text'].split())[:160]}…"
-                  for n, (cid, score_) in enumerate(r["ranked"][:3], start=1)]
+    lines += [f"## Misses: {len(misses)} of {len(answerable)} questions had no passage holding the answer in the top 10", ""]
+    for r in misses[:60]:
+        lines += [f"### {r['question_id']} ({r['type']})", f"- Question: {r['question']}", f"- Answer: {r['golden_answer']}"]
+        lines += [f"- Expected: \"{' '.join(quote.split())[:240]}\"" for quote in r["expected"]]
+        lines += [f"  {p['rank']}. {(p.get('source') or {}).get('pdf', '')}: {' '.join(p.get('text', '').split())[:160]}…" for p in r["passages"][:3]]
         lines.append("")
-    write_text(REPORT, "\n".join(lines))
-    folder = save_run(questions, rows, results, topical, templated)
-    print(f"scored {len(results)} general and {len(topical)} template questions -> {REPORT}; "
-          f"run kept in {folder.relative_to(DATA_DIR.parent)}")
+    return lines
 
 
 def run_results(name: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """A kept run's results and manifest by its folder name in data/runs/, or 'current' for data/results.jsonl."""
+    """A kept scoring's rows and manifest, by its folder name in data/runs/."""
     folder = RUNS / name
-    path = RESULTS if name == "current" else folder / "results.jsonl"
-    if not path.exists():
-        raise BenchError(f"no results for {name!r}: give 'current' or a folder of data/runs/ ({', '.join(runs()[-5:])})")
+    if not (folder / "results.jsonl").exists():
+        raise BenchError(f"no run {name!r} in data/runs/ (newest: {', '.join(runs()[-5:]) or 'none'})")
     manifest = folder / "manifest.json"
-    return read_jsonl(path), (json.loads(manifest.read_text()) if name != "current" and manifest.exists() else {})
+    return read_jsonl(folder / "results.jsonl"), (json.loads(manifest.read_text()) if manifest.exists() else {})
 
 
 def runs() -> list[str]:
-    """The runs `bench evaluate` kept (each has a manifest), oldest first: a run's name starts with its time."""
+    """The kept runs (each has a manifest and scored rows), oldest first: a run's name starts with its time."""
     return sorted(p.parent.name for p in RUNS.glob("*/manifest.json") if (p.parent / "results.jsonl").exists())
+
+
+def scored_runs() -> list[str]:
+    """The runs `bench score` kept against a golden set, oldest first."""
+    return [r for r in runs() if "golden" in json.loads((RUNS / r / "manifest.json").read_text())]
 
 
 def mcnemar(a: list[float], b: list[float]) -> float:
@@ -382,23 +316,28 @@ def mcnemar(a: list[float], b: list[float]) -> float:
 
 
 def set_of(result: dict[str, Any]) -> str:
-    return "template" if "template" in result else "general"
+    """general or templates; runs before 2026-12 marked template questions by their template only."""
+    return result.get("set") or ("templates" if "template" in result else "general")
 
 
 def compare(a: str, b: str) -> str:
-    """Markdown: two runs on the questions both scored (matched by content id), per set (general first, the headline)
-    and type, with McNemar's p for each hit rate, and the questions one found in the top 10 and the other didn't."""
+    """Markdown: two runs on the questions both scored (matched by content id), per set and type, with McNemar's p
+    for each hit rate, and the questions one found in the top 10 and the other didn't."""
     (ra, ma), (rb, mb) = run_results(a), run_results(b)
     ka, kb = ({r["uid"]: r for r in rs if r.get("uid") and r.get("answerable", True)} for rs in (ra, rb))
     both = sorted(ka.keys() & kb.keys())
-    lines = [f"# Compare {a} with {b}", "",
-             *[f"- {n}: test set `{m.get('test_set', '?')}`, code `{m.get('code', '?')}`, questions by {', '.join(m.get('question_models', [])) or '?'}"
-               for n, m in ((a, ma), (b, mb))],
+
+    def about(n: str, m: dict[str, Any]) -> str:
+        golden = m.get("golden") or {}
+        rule = (m.get("scoring") or {}).get("rule") or "chunk position (bench evaluate, before 2026-12)"
+        return f"- {n}: golden set `{golden.get('id') or m.get('test_set', '?')}`, scored by {rule}, code `{m.get('code', '?')}`"
+
+    lines = [f"# Compare {a} with {b}", "", about(a, ma), about(b, mb),
              f"- answerable questions in both: {len(both)}; only in {a}: {len(ka.keys() - kb.keys())}; only in {b}: {len(kb.keys() - ka.keys())}", ""]
     if not both:
-        return "\n".join(lines + ["No question in common: the runs scored different test sets."])
+        return "\n".join(lines + ["No question in common: the runs scored different questions."])
     rows = []
-    for kind in ("general", "template"):
+    for kind in ("general", "templates"):
         mine = [u for u in both if set_of(ka[u]) == kind]
         for name, ids in [] if not mine else [("all", mine), *sorted(groupby([{"uid": u, "type": ka[u]["type"]} for u in mine], "type").items())]:
             ids = ids if name == "all" else [x["uid"] for x in ids]
@@ -412,37 +351,3 @@ def compare(a: str, b: str) -> str:
         lines += [f"## {label}: {len(flips)}", ""] + [f"- {ka[u]['question_id']} ({set_of(ka[u])} {ka[u]['type']}): {ka[u]['question']}"
                                                       for u in flips[:40]] + [""]
     return "\n".join(lines)
-
-
-def score_external(path: Path) -> str:
-    """Markdown: another search system scored by the text it returned. Each line of the JSONL file is
-    {"uid": ..., "passages": [text, ...]} best first. A passage counts when it holds an evidence quote (holds) and, if
-    the question has an answer, one of its answer spans. Every current answerable question is scored: one with no
-    line is a miss. General questions are the headline; template questions are reported apart."""
-    current = [(q, "general") for row in question_rows() for q in row["questions"]] + [(q, "template") for q in current_questions()]
-    lines = {line.get("uid"): line for line in read_jsonl(path)}
-    scored, answered = [], 0
-    for q, kind in current:
-        if not q["evidence"]:
-            continue
-        line = lines.get(q["uid"])
-        answered += line is not None
-        pieces = [words_of(p).strip() for p in (q.get("answer") or "").split(";") if words_of(p).strip()]
-        hits = {n for n, text in enumerate((line or {}).get("passages", []), start=1)
-                if any(holds(text, ev["quote"]) for ev in q["evidence"]) and (not pieces or any(f" {p} " in words_of(text) for p in pieces))}
-        first = min(hits, default=None)
-        scored.append({"set": kind, "type": q["type"], "split": split_of(q), "rr": 1 / first if first else 0.0,
-                       **{f"hit@{k}": float(first is not None and first <= k) for k in KS}})
-    if not answered:
-        raise BenchError(f"{path.name}: no line matches a current answerable question by uid (see the uids in a golden file, data/golden/)")
-    unknown = len(lines.keys() - {q["uid"] for q, _ in current})
-    general, template = ([r for r in scored if r["set"] == kind] for kind in ("general", "template"))
-    out = [f"# {path.name} scored by its returned text", "",
-           (f"{answered} of {len(scored)} answerable questions have a line; a question with no line counts as a miss. "
-            f"{sum(not q['evidence'] for q, _ in current)} unanswerable questions aren't scored; {unknown} lines with an unknown uid "
-            f"were skipped. A passage counts when it holds the evidence quote (or a run of {WINDOW} of its words) and one of the "
-            "answer's spans, word for word."), ""]
-    for label, rows in (("General questions (the headline)", general), ("Template questions", template)):
-        if rows:
-            out += [f"## {label}", "", *_table(with_intervals(summary(rows, "type"))), "", *_table(with_intervals(summary(rows, "split"))), ""]
-    return "\n".join(out)

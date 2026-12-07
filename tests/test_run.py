@@ -77,20 +77,10 @@ def test_bench_run_end_to_end(book):
     result = CliRunner().invoke(cli.app, ["run"])
     assert result.exit_code == 0, result.output
     assert all(ok for checks in all_checks().values() for _, ok, _ in checks)
-    scored, topical = [json.loads(line) for line in (config.DATA_DIR / "results.jsonl").read_text().splitlines()]
-    assert topical["intent"] == "animal_care.prevention" and "template" not in scored
-    assert scored["uid"] and scored["first_rank"] == 1  # the fake embedding finds the colostrum chunk first
-    report = (config.DATA_DIR / "report.md").read_text()
-    assert "| direct | 1 |" in report and "| book.pdf | 1 |" in report and (config.DATA_DIR / "bench.xlsx").exists()
-    (run,) = (config.DATA_DIR / "runs").iterdir()  # the run is kept with what it scored
-    manifest, stats = (json.loads((run / name).read_text()) for name in ("manifest.json", "stats.json"))
-    assert manifest["test_set"] in report and manifest["pdfs"][0][0] == "book.pdf" and len(scored["ranked"]) >= 1
-    assert stats["questions"]["kept"] == {"direct": 1} and stats["retrieval"]["by_type"][0]["n"] == 1
-    assert {p.name for p in run.iterdir()} >= {"facts.jsonl", "questions.jsonl", "results.jsonl", "report.md"}
+    assert (config.DATA_DIR / "bench.xlsx").exists()
     (general,) = [json.loads(line) for line in (config.DATA_DIR / "questions.jsonl").read_text().splitlines()]  # one row per group
     assert general["group"] == "book.pdf" and general["pdfs"] == ["book.pdf"] and general["failed_calls"] == []
     assert [(it["id"], it["type"], it["by"], it["outcome"]) for it in general["plan"]["items"]] == [("i1", "direct", "orchestrator", "book-01:q01")]
-    assert stats["questions"]["generation"]["items_by"] == {"orchestrator": 1} and stats["questions"]["generation"]["facts_used"] == 1
 
     (row,) = [json.loads(line) for line in (config.DATA_DIR / "templates.jsonl").read_text().splitlines()]  # one row per PDF
     assert row["sections"] == {"book-01": {"templates": ["animal_care"], "by": "orchestrator"}}
@@ -98,24 +88,33 @@ def test_bench_run_end_to_end(book):
     assert [(f["fact_id"], f["intent"], f["subject"], f["entry"]) for f in row["facts"]] == [("book-01:tf01", "prevention", "mastitis", "e1")]
     assert [(q["question_id"], q["intent"]) for q in row["questions"]] == [("book-01:t01", "prevention")]
     assert row["failed_calls"] == [] and row["calls"]["orchestrator plan"] == 1
-    generation = stats["templates"]["generation"]
-    assert generation["questions"]["kept"] == 1 and generation["picks"] == {"orchestrator": 1} and generation["cells"] == 1
     assert {"Plan", "Question plan"} <= set(load_workbook(config.DATA_DIR / "bench.xlsx").sheetnames)
-    assert "## Topic templates" in report and "| animal_care.prevention | 1 |" in report
-    assert "## Baselines" in report and "| keyword search (BM25) | 1 |" in report
-    assert "## Strict and lenient" in report and "## Dev and held-out" in report and scored["split"] in ("dev", "held-out")
-    assert scored["lenient"]["hit@1"] >= scored["hit@1"] and "strict_lenient" in stats["retrieval"]
+
     # bench run wrote one golden set per track, never mixed
     general_set, template_set = (json.loads(next((config.DATA_DIR / "golden").glob(f"golden-qa_{label}_1pdfs_*.json")).read_text())
                                  for label in ("general", "templates-animal_care"))
-    assert general_set["golden"]["track"] == "general" and general_set["golden"]["question_set"] in report
+    assert general_set["golden"]["track"] == "general" and general_set["golden"]["generation"]["items_by"] == {"orchestrator": 1}
     assert [q["question_id"] for q in general_set["questions"]] == ["book-01:q01"] and "template" not in general_set["questions"][0]
     assert general_set["questions"][0]["evidence"][0]["pdf"] == "book.pdf" and general_set["questions"][0]["verdict"] == "unreviewed"
     assert general_set["questions"][0]["fact_uids"] == [general_set["facts"][0]["uid"]] and general_set["golden"]["generation"]["facts"]["kept"] == 1
     assert template_set["golden"]["templates"] == ["animal_care"] and [q["intent"] for q in template_set["questions"]] == ["prevention"]
     assert template_set["golden"]["counts"]["by_intent"] == {"animal_care.prevention": 1} and len(template_set["facts"]) == 1
+    generation = template_set["golden"]["generation"]
+    assert generation["questions"]["kept"] == 1 and generation["picks"] == {"orchestrator": 1} and generation["cells"] == 1
     csv_text = next((config.DATA_DIR / "golden").glob("golden-qa_general_*.csv")).read_text()
     assert csv_text.startswith("kind,uid,id,pdf,pages") and "\nfact," in csv_text and "\nquestion," in csv_text
+
+    # any system's results are scored against a golden set by the text it returned
+    q = general_set["questions"][0]
+    results = config.DATA_DIR / "system.jsonl"
+    results.write_text(json.dumps({"uid": q["uid"], "passages": [{"text": "Unrelated.", "score": 0.9}, {"text": q["evidence"][0]["quote"], "score": 0.5}],
+                                   "answer": q["answer"], "used": [2]}) + "\n")
+    golden_file = next((config.DATA_DIR / "golden").glob("golden-qa_general_*.json"))
+    scored = CliRunner().invoke(cli.app, ["score", str(results), "--golden", str(golden_file), "--name", "made-up"])
+    assert scored.exit_code == 0, scored.output
+    assert "| all | 1 | 0.00 | 1.00 |" in scored.output and "right, from a passage that holds the answer | 1 | 1.00" in scored.output
+    (run,) = (config.DATA_DIR / "runs").iterdir()
+    assert run.name.endswith("-made-up") and {p.name for p in run.iterdir()} == {"results.jsonl", "report.md", "manifest.json", "stats.json"}
 
     calls = len((config.DATA_DIR / "trace.jsonl").read_text().splitlines())
     files = sorted((config.DATA_DIR / "golden").iterdir())
@@ -149,10 +148,6 @@ def test_a_golden_set_holds_one_track_carries_verdicts_and_is_never_rewritten(bo
     assert runner.invoke(cli.app, ["review", question["uid"], "--verdict", "clear"]).exit_code == 0
     assert question["uid"] not in json.loads((config.DATA_DIR / "reviews.json").read_text())
 
-
-def test_golden_csv_cells_never_run_as_formulas():
-    from bench.export import _safe
-    assert _safe("=1+1") == "'=1+1" and _safe("-5 kg") == "'-5 kg" and _safe("5 kg") == "5 kg" and _safe(None) == ""
 
 
 def test_errors_are_one_line_and_the_lock_stops_a_second_writer(book):

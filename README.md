@@ -1,8 +1,8 @@
 # eval-bench
 
-**A search-quality benchmark built from our own PDFs.** It measures how often a search system finds the passage that answers a question.
+**Golden question-and-answer sets for testing search, built from our own PDFs.** They measure how often a search system or chatbot finds the passage that answers a question, and whether its answer is right.
 
-LLM agents read the PDFs, extract facts and write questions about them. A **regex audit, not an AI,** checks that every fact and every answer is the PDF's own text. Each kept question carries the exact passage it was written from, so a search can be scored without anyone judging its results. Today the system under test is a local Qdrant test bed built from the same PDFs; any other system can be scored from the text it returns.
+LLM agents read the PDFs, extract facts and write questions about them. A **regex audit, not an AI,** checks that every fact and every answer is the PDF's own text. Each kept question carries the exact passage it was written from, so any search system or chatbot can be scored from the text it returns, without anyone judging its results.
 
 > **New here?** The [quick start](#quick-start) gets a first run going, and [SETUP.md](SETUP.md) covers every setting and command.
 
@@ -25,23 +25,23 @@ LLM agents read the PDFs, extract facts and write questions about them. A **rege
 | | |
 |---|---|
 | **Input** | PDFs: books, booklets, handbooks, statistical reports, scheme documents |
-| **Output** | Golden sets, one per track (facts and questions with their evidence and your verdicts, as JSON and CSV in `data/golden/`), a scored report (`report.md`) and a workbook of everything (`bench.xlsx`) |
-| **Models** | Gemma 4 31B (self-hosted, the primary model) or Gemma 4 12B on Ollama (the local fallback); `bge-m3` embeddings |
-| **Search under test** | A local Qdrant test bed, plus any other system through `bench score` |
+| **Output** | Golden sets, one per track (facts and questions with their evidence and your verdicts, as JSON and CSV in `data/golden/`), a workbook of everything (`bench.xlsx`), and a scored report for each system you test |
+| **Models** | Gemma 4 31B (self-hosted, the primary model) or Gemma 4 12B on Ollama (the local fallback) |
+| **Systems under test** | Any search system or chatbot, from a results file of the passages (and answers) it returned: `bench score` |
 | **Interface** | The `bench` command line and a Streamlit web UI (`bench ui`) |
-| **Stack** | Python 3.11–3.13 with uv, pydantic-ai, PyMuPDF, Qdrant, Docker |
+| **Stack** | Python 3.11–3.13 with uv, pydantic-ai, PyMuPDF |
 
 ## Quick start
 
-Needs uv, Docker and Ollama, with Ollama's context length set to at least 32K.
+Needs uv, and Ollama with its context length set to at least 32K (or the 31B's URL and key).
 
 ```bash
 uv sync --locked                               # Python dependencies
-ollama pull bge-m3 && ollama pull gemma4:12b   # embeddings, and the local LLM
-docker compose up -d                           # the local Qdrant test bed
+ollama pull gemma4:12b                         # the local LLM
 cp .env.example .env                           # add the 31B's URL and key here, if you have them
 mkdir -p pdfs && cp /path/to/your/*.pdf pdfs/  # the PDFs to build the benchmark from
-uv run bench run                               # every stage; then read data/report.md
+uv run bench run                               # every stage, then a golden set per track in data/golden/
+uv run bench score results.jsonl --golden data/golden/<file>.json   # score a system's results against one
 ```
 
 **[SETUP.md](SETUP.md)** explains each step, every setting and option, and what to do when something fails.
@@ -49,9 +49,8 @@ uv run bench run                               # every stage; then read data/rep
 ## How it works
 
 ```
-PDFs ──► segment ──┬──► facts ──► questions ──┬──► evaluate ──► report.md
-                   ├──► templates run ────────┤                golden sets
-                   └──► index (test bed) ─────┘
+PDFs ──► segment ──┬──► facts ──► questions ──► golden set (general track) ───┐
+                   └──► templates run ────────► golden set (templates track) ─┴──► bench score ◄── a system's results
 ```
 
 | # | Stage | What happens | Agents | Output in `data/` |
@@ -60,15 +59,15 @@ PDFs ──► segment ──┬──► facts ──► questions ──┬─
 | 2 | `facts` | Reads each section in parts of about 12,000 characters. One agent picks searchable topics, one points at the sentences that state each, one reviews. Code cuts the quote from those sentences | planner, extractor, reviewer | `facts.jsonl` |
 | 3 | `questions` | Code lists which facts suit each question type. An orchestrator plans which question each fact (or pair of facts) gets, writers write them, and a draft the audit rejects goes back to its writer once | orchestrator, a writer per type, reviewer | `questions.jsonl` |
 | 3b | `templates run` | The same, aimed at what people ask about a kind of document: symptoms, vaccination, scheme benefits, growth figures | orchestrator, readers, extractors, writers | `templates.jsonl` |
-| 4 | `index` | Cuts every section into chunks of up to 1,200 characters, embeds them with `bge-m3` and stores them in Qdrant | none | `chunks.jsonl` |
-| 5 | `evaluate` | Searches with every question. A hit is a returned chunk that overlaps the question's evidence quote | none | `report.md`, `results.jsonl` |
+| 4 | `golden` | Writes one track's facts and questions, with their evidence and your verdicts, as a golden set | none | `golden/*.json`, `.csv` |
+| 5 | `score` | Scores a system's results file against a golden set: did a returned passage hold the answer, and at what rank; was its answer right | none | `runs/<run>/` |
 
 **Two tracks, never mixed.** The *general* track (facts, then questions) covers every section evenly; the *templates* track (templates run) asks what people ask about a kind of document. `bench run --track general`, `--track templates` or `both` (the default) runs a track's stages in order, checking each stage's output before the next one starts, then writes the workbook and one golden set per track. `bench golden` writes a golden set on its own, for the general track or for the templates you pick. Every agent call is shown live, saved to `data/trace.jsonl` and cached, so a re-run only asks the model what it hasn't asked before.
 
 <details>
 <summary><b>More on each stage</b></summary>
 
-**1. segment.** Page text comes from PyMuPDF's layout engine. Running headers, page numbers, stray glyphs and junk OCR pages are removed, and every page gets a status (text, image only, garbled, broken font, blank). An agent reads the printed table of contents; code checks each entry against the TOC text and finds it in the body to work out the page offset. Each top-level entry becomes a section (one longer than 30,000 characters is cut at its sub-entries), and every page belongs to exactly one section. A PDF without a usable TOC becomes one section. Front matter, boilerplate (preface, abbreviations), back matter (annexures, references, glossary, index), covers and sections under 500 characters are indexed but get no questions.
+**1. segment.** Page text comes from PyMuPDF's layout engine. Running headers, page numbers, stray glyphs and junk OCR pages are removed, and every page gets a status (text, image only, garbled, broken font, blank). An agent reads the printed table of contents; code checks each entry against the TOC text and finds it in the body to work out the page offset. Each top-level entry becomes a section (one longer than 30,000 characters is cut at its sub-entries), and every page belongs to exactly one section. A PDF without a usable TOC becomes one section. Front matter, boilerplate (preface, abbreviations), back matter (annexures, references, glossary, index), covers and sections under 500 characters get no questions.
 
 **2. facts.** A section gets one fact per 3,000 characters (3 to 15), shared evenly across its parts so the facts cover all of it.
 - The **planner** sees numbered paragraphs and picks topics, each a *figure* (one value) or an *explanation* (a procedure, list, comparison or rule).
@@ -82,7 +81,7 @@ PDFs ──► segment ──┬──► facts ──► questions ──┬─
 
 **3b. templates run.** Per PDF: the orchestrator decides which templates each section answers; a reader per part lists every (intent, subject, passage) it states; the orchestrator keeps those worth a fact and names each subject once across the document; extractors point at sentences, and writers write the questions.
 
-**4–5. index and evaluate.** Sections are cut into chunks with no overlap or gaps. Gold chunks are those that overlap the evidence quote, so scoring needs no judging. `evaluate` first checks that every question's evidence still matches the indexed text.
+**4–5. golden and score.** A golden set holds one track, with every fact's verbatim quote and position. A system is scored from the text it returned, so its own chunking doesn't matter: a returned passage holds the answer when it holds the evidence quote (or a run of 10 of its words) and a span of the answer. We try golden sets on our own test bed and chatbot (a local Qdrant with `bge-m3`), which are kept out of this repository.
 
 </details>
 
@@ -172,40 +171,45 @@ The orchestrator decides which templates each section answers, and you can overr
 
 ## Scoring
 
+`bench score` reads a **results file**: for each golden question, the passages a system returned (best first) and, for a chatbot, its answer and which passages it used ([format](SETUP.md#11-score-a-search-system-or-chatbot)). A passage **holds the answer** when it holds the evidence quote (or a run of 10 of its words) and a span of the answer, word for word.
+
 | Measure | Meaning |
 |---|---|
-| **hit@k** (k = 1, 3, 5, 10) | the share of questions whose answer passage is among the top k results |
-| **MRR** | the mean of 1 / rank of the first answer passage (0 when it isn't in the top 100) |
-| **95% interval** | a Wilson interval; groups of fewer than 30 questions are marked |
+| **hit@k** (k = 1, 3, 5, 10) | the share of questions where a passage holding the answer is among the first k returned |
+| **MRR** | the mean of 1 / the rank of the first such passage (0 when none is returned) |
+| **95% interval** | a Wilson interval: the range the true rate likely lies in; groups of fewer than 30 questions are marked |
+| **Answer right** (chatbots) | the answer holds every part of the golden answer, word for word (regex). Rewording counts as wrong, so this is a lower bound |
+| **Outcome** (chatbots) | right from a passage that holds the answer; right but not from one; wrong though such a passage was returned; wrong and none was returned |
+| **Declined** (chatbots) | an unanswerable question answered with the system's "I don't know" phrase |
 
-The report breaks these down by question type and by PDF, and adds:
-- **Strict and lenient.** Strict, the headline, counts only the passage a question was written from. Lenient also counts a chunk elsewhere that holds the same quote, or an answer span of 5 or more words, verbatim.
-- **Dev and held-out.** One section in 5 is held out with every question that touches it. Tune a search system on dev and report held-out.
-- **Baselines.** The same questions over the same chunks with BM25 keyword search, and with a hybrid of BM25 and embeddings (reciprocal rank fusion).
-- **Unanswerable questions.** How sure the search looks when there is no answer, against answerable questions.
-- **Misses.** Every question with no answer passage in the top 10, and what came back instead.
-
-Two more commands:
-- **`bench compare`** compares two runs on the questions both scored, per type with McNemar's test, and lists what one found and the other missed.
-- **`bench score`** scores another search system from the passage text it returned for each question of a golden set. See [SETUP.md](SETUP.md#11-score-another-search-system).
+The report breaks these down by question type, PDF, split and template intent, and lists every question with no passage holding the answer in the top 10, with what came back instead. **Dev and held-out:** one section in 5 is held out with every question that touches it; tune a system on dev and report held-out. **`bench compare`** compares two scorings on the questions both scored, per type with McNemar's test, and lists what one found and the other missed.
 
 ## Latest results
 
-Run of 23 November 2026: five PDFs on dairy farming, animal nutrition, dairy husbandry practice, aflatoxin and livestock statistics; questions written by Gemma 4 31B. A new run writes its own `data/report.md`.
+7 December 2026, on our own test bed (a local Qdrant with `bge-m3` embeddings, kept out of this repository). The five PDFs cover dairy farming, animal nutrition, dairy husbandry practice, aflatoxin and livestock statistics; the questions were written by Gemma 4 31B. `bench score` writes a report like this for every system you score.
 
-| Questions | Search | n | hit@1 | hit@10 | MRR |
+| Golden set | Search | n | hit@1 | hit@10 | MRR |
 |---|---|---|---|---|---|
-| General | embeddings (`bge-m3`, the test bed) | 284 | 0.76 | 0.95 | 0.83 |
-| General | BM25 keyword search | 284 | 0.80 | 0.95 | 0.87 |
-| General | hybrid (BM25 + embeddings) | 284 | 0.77 | 0.99 | 0.86 |
-| Template | embeddings | 338 | 0.60 | 0.91 | 0.71 |
+| General | embeddings | 284 | 0.75 | 0.95 | 0.82 |
+| General | BM25 keyword search | 284 | 0.80 | 0.95 | 0.86 |
+| General | hybrid (both, by rank fusion) | 284 | 0.76 | 0.99 | 0.85 |
+| Templates (all three) | embeddings | 339 | 0.61 | 0.92 | 0.71 |
+| Templates (all three) | BM25 keyword search | 339 | 0.58 | 0.87 | 0.68 |
+| Templates (all three) | hybrid | 339 | 0.61 | 0.94 | 0.73 |
 
-That run scored 639 questions: 301 general (284 answerable, 17 unanswerable) and 338 template questions; 529 were dev and 110 held-out. Keyword search beating embeddings is a warning, explained below.
+**A minimal chatbot** over the hybrid search (8 passages, Gemma 4 31B) answered the general set:
+- **66% of its answers** hold every part of the golden answer word for word: 97% of the precise questions, but only about a quarter of the two-fact ones.
+- **This is a floor.** In a hand check of the answers marked wrong, most were right in other words.
+- **It declined 16 of the 17** unanswerable questions.
+
+**Keyword search beats embeddings on the general set**, a sign that those questions borrow the PDFs' wording. On the template set, embeddings win.
+
+**The scoring rule changed on 7 December**, from chunk position to text containment, so that any system can be scored. On the same searches, both rules agree on hit@10 for every general question.
 
 ## Limitations
 
 - **Questions are close to their passages.** BM25 beating embeddings shows the questions still borrow the PDFs' wording, so these scores flatter any search. Real users' questions will be harder.
-- **One gold passage per question.** Lenient scoring catches a fact restated word for word, not the same fact in other words, so a search can be marked wrong for a valid answer found elsewhere.
+- **Matching is word for word.** A passage that states the same fact in other words, and an answer that rewords the golden one, count as misses: the scores are lower bounds.
 - **The audit checks wording, not sense.** Some multi-hop pairs join two unrelated needs, and some unanswerable questions swap in an implausible term.
 - **English only**, for now.
 
@@ -223,17 +227,14 @@ bench/                  the pipeline, one flat package
   orchestrator.py       stage 3 and templates run: plan, write, repair, review
   templates.py          topic templates and their audit
   verify.py             the regex audit
-  testbed.py            stage 4: chunks, embeddings, Qdrant and BM25
-  evaluate.py           stage 5: scoring, bench compare, bench score
+  evaluate.py           bench score and bench compare: any system's results against a golden set
   checks.py             bench check
-  export.py             bench export, bench golden, bench review
+  export.py             bench export, bench golden (golden sets), bench review (verdicts)
   ui.py                 bench ui (Streamlit)
-tests/                  offline tests: no LLM or Qdrant needed
+tests/                  offline tests: no LLM needed
 templates/              topic templates, one TOML file per kind of document
 question_types.toml     question types: count, source, prompt and audit rules
 vocab.toml              word lists that absent terms come from
-docker-compose.yml      the local Qdrant test bed
-postman/                a Postman collection for the local Qdrant and Ollama
 .env.example            the settings to copy into .env
 .github/                CI (lint and the offline tests) and the pull-request template
 ```
