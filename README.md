@@ -182,7 +182,7 @@ General questions cover every section evenly. **Templates** aim at what people a
 | **Outcome** (chatbots) | right from a passage that holds the answer; right but not from one; wrong though such a passage was returned; wrong and none was returned |
 | **Declined** (chatbots) | an unanswerable question answered with the system's "I don't know" phrase |
 
-The report breaks these down by question type, PDF, split and template intent, and lists every question with no passage holding the answer in the top 10, with what came back instead. **Dev and held-out:** one section in 5 is held out with every question that touches it; tune a system on dev and report held-out. **`bench compare`** compares two scorings on the questions both scored, per type with McNemar's test, and lists what one found and the other missed.
+The report opens with the result in one sentence and a worked example from the run ("the passage came back 2nd, so it counts for hit@3 but not hit@1"), breaks the numbers down by question type, PDF, split and template intent, ends with a glossary, and lists every question with no passage holding the answer in the top 10, with what came back instead. The UI's Results tab shows the same as charts. **Dev and held-out:** one section in 5 is held out with every question that touches it; tune a system on dev and report held-out. **`bench compare`** compares two scorings on the questions both scored, per type with McNemar's test, and lists what one found and the other missed.
 
 ## Latest results
 

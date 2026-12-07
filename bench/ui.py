@@ -465,6 +465,136 @@ def question_card(st: Any, q: dict[str, Any], track: str, reviews: dict[str, dic
     judge(st, q["uid"], q["question_id"], reviews, earlier)
 
 
+RAMP = ("#1757ac", "#257de0", "#519ced", "#84b9f3", "#9c9c9c")  # where the answer came, best first (one blue ramp), then grey for a miss
+LINE = "#257de0"  # a single series: the palette's first slot
+PAIR = ("#257de0", "#f47230")  # two runs side by side: the palette's first two slots
+QUARTERS = [0, 0.25, 0.5, 0.75, 1]  # percentage ticks: fewer, so none collide
+
+
+def compared(st: Any, a: str, b: str) -> None:
+    """Two runs' hit@k curves on the questions both scored: the higher line finds answers sooner."""
+    import altair as alt
+    import pandas as pd
+
+    from bench import evaluate
+    (ra, _), (rb, _) = evaluate.run_results(a), evaluate.run_results(b)
+    ka, kb = ({r["uid"]: r for r in rs if r.get("uid") and r.get("answerable", True)} for rs in (ra, rb))
+    both = sorted(ka.keys() & kb.keys())
+    if not both:
+        return
+    names = [describe(a), describe(b)]
+    curve = pd.DataFrame([{**c, "run": name, "95% interval": evaluate.between(c["low"], c["high"])}
+                          for name, k in zip(names, (ka, kb)) for c in evaluate.hit_curve([k[u] for u in both])])
+    st.caption(f"The {len(both)} answerable questions both runs scored: the share answered within the first k results. The higher line finds "
+               "answers sooner; the table below says which differences are larger than chance.")
+    color = alt.Color("run:N", scale=alt.Scale(domain=names, range=list(PAIR)), legend=alt.Legend(title=None, orient="top", labelLimit=420))
+    base = alt.Chart(curve).encode(x=alt.X("k:Q", scale=alt.Scale(domain=[1, 10]), axis=alt.Axis(tickCount=10, title="results read (k)")),
+                                   y=alt.Y("rate:Q", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", values=QUARTERS, title="answer found in the first k")),
+                                   color=color)
+    st.altair_chart((base.mark_line(strokeWidth=2, point=alt.OverlayMarkDef(size=64, filled=True)).encode(
+        tooltip=["run:N", alt.Tooltip("k:Q", title="results read"), alt.Tooltip("rate:Q", format=".0%", title="found"), "95% interval:N"])
+        ).properties(height=280), width="stretch")
+
+
+def describe(run: str) -> str:
+    """A scored run as the reader knows it: its name, the golden set's track and templates, and when."""
+    import json
+
+    from bench import evaluate
+    m = json.loads((evaluate.RUNS / run / "manifest.json").read_text())
+    g = m.get("golden") or {}
+    if not g:
+        return f"{run} (bench evaluate, before golden sets)"
+    track = g.get("track", "?") + (f" ({', '.join(g['templates'])})" if g.get("templates") else "")
+    return f"{m.get('name', run)} · {track} · {run[:13]}"
+
+
+def scored_charts(st: Any, answerable: list[dict[str, Any]], key: str, groups: list[str]) -> None:
+    """The scoring as charts, each with what it shows in plain words: where the answer came per group, the hit@k curve,
+    and hit@5 per group with its interval. Every chart has hover values and a table underneath."""
+    import altair as alt
+    import pandas as pd
+
+    from bench import evaluate
+    label = "question type" if key == "type" else "template intent"
+    first = {g: sum(r["first_rank"] == 1 for r in answerable if r[key] == g) / max(1, sum(r[key] == g for r in answerable)) for g in groups}
+    order = sorted(groups, key=lambda g: -first[g])
+    dist = pd.DataFrame([{label: g, "where": b, "rank": i, "questions": sum(evaluate.bucket(r["first_rank"]) == b for r in answerable if r[key] == g)}
+                         for g in groups for i, b in enumerate(evaluate.BUCKETS)])
+    dist["share"] = dist["questions"] / dist.groupby(label)["questions"].transform("sum").clip(lower=1)
+    st.subheader("Where the answer was found")
+    st.caption(f"One bar per {label}, split by where the first passage holding the answer came in the results. The more dark blue on "
+               "the left, the sooner it was found; grey means it wasn't in the first ten. Best first.")
+    st.altair_chart(alt.Chart(dist).mark_bar(size=18).encode(
+        y=alt.Y(f"{label}:N", sort=order, title=None),
+        x=alt.X("share:Q", stack="normalize", axis=alt.Axis(format="%", values=QUARTERS, title="share of questions")),
+        color=alt.Color("where:N", sort=list(evaluate.BUCKETS), scale=alt.Scale(domain=list(evaluate.BUCKETS), range=list(RAMP)),
+                        legend=alt.Legend(title="first passage holding the answer", orient="top")),
+        order=alt.Order("rank:Q"),
+        tooltip=[f"{label}:N", "where:N", "questions:Q", alt.Tooltip("share:Q", format=".0%")]).properties(height=30 * len(groups) + 40),
+        width="stretch")
+
+    curve = pd.DataFrame(evaluate.hit_curve(answerable))
+    curve["95% interval"] = [evaluate.between(lo, hi) for lo, hi in zip(curve["low"], curve["high"])]
+    st.subheader("How many are found as you read further down")
+    st.caption("Left to right: the share of questions whose answer is in the first result, the first two, and so on to the first ten. "
+               "The shaded band is the 95% interval: the true rate likely lies inside it.")
+    base = alt.Chart(curve).encode(x=alt.X("k:Q", scale=alt.Scale(domain=[1, 10]), axis=alt.Axis(tickCount=10, title="results read (k)")))
+    st.altair_chart((base.mark_area(opacity=0.12, color=LINE).encode(y=alt.Y("low:Q", scale=alt.Scale(domain=[0, 1]),
+                                                                            axis=alt.Axis(format="%", values=QUARTERS, title="answer found in the first k")), y2="high:Q")
+                     + base.mark_line(color=LINE, strokeWidth=2, point=alt.OverlayMarkDef(size=64, filled=True, color=LINE)).encode(
+                         y="rate:Q", tooltip=[alt.Tooltip("k:Q", title="results read"), alt.Tooltip("rate:Q", format=".0%", title="found"),
+                                              "95% interval:N"])).properties(height=280), width="stretch")
+
+    rows5 = []
+    for g in groups:
+        mine = [r for r in answerable if r[key] == g]
+        hit = sum(bool(r["first_rank"]) and r["first_rank"] <= 5 for r in mine)
+        low, high = evaluate.wilson(hit, len(mine))
+        rows5.append({label: g + (" *" if len(mine) < evaluate.SMALL else ""), "hit@5": hit / len(mine), "low": low, "high": high,
+                      "questions": len(mine), "95% interval": evaluate.between(low, high)})
+    five = pd.DataFrame(rows5).sort_values("hit@5", ascending=False)
+    st.subheader(f"hit@5 by {label}")
+    st.caption(f"The share of each {label}'s questions answered within the first five results, best first. The thin line is the 95% "
+               f"interval; a * marks fewer than {evaluate.SMALL} questions, so read those as rough.")
+    y = alt.Y(f"{label}:N", sort=list(five[label]), title=None)
+    bars = alt.Chart(five).mark_bar(size=16, cornerRadiusEnd=4, color=LINE).encode(
+        y=y, x=alt.X("hit@5:Q", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", values=QUARTERS, title="hit@5")),
+        tooltip=[f"{label}:N", alt.Tooltip("hit@5:Q", format=".0%"), "95% interval:N", "questions:Q"])
+    rule = alt.Chart(five).mark_rule(color="#666666").encode(y=y, x="low:Q", x2="high:Q")
+    text = alt.Chart(five).mark_text(align="left", dx=6).encode(y=y, x="high:Q", text=alt.Text("hit@5:Q", format=".0%"))
+    st.altair_chart((bars + rule + text).properties(height=30 * len(groups) + 40), width="stretch")
+    with st.expander("These numbers as a table"):
+        st.dataframe(five.drop(columns=["low", "high"]).style.format({"hit@5": "{:.0%}"}), hide_index=True, width="stretch")
+
+
+def answer_charts(st: Any, answerable: list[dict[str, Any]], unanswerable: list[dict[str, Any]]) -> None:
+    """A chatbot's answers: the four outcomes, and the unanswerable questions it declined."""
+    import altair as alt
+    import pandas as pd
+
+    from bench import evaluate
+    answered = [r for r in answerable if "outcome" in r]
+    if not answered:
+        return
+    st.subheader("The chatbot's answers")
+    st.caption("Each answer is right when it holds every part of the golden answer word for word, and grounded when it came from a passage "
+               "holding that answer. A correct answer in other words counts as wrong, so the right share is a floor.")
+    df = pd.DataFrame([{"outcome": o, "questions": sum(r["outcome"] == o for r in answered)} for o in evaluate.OUTCOMES])
+    df["share"] = df["questions"] / len(answered)
+    y = alt.Y("outcome:N", sort=list(evaluate.OUTCOMES), title=None, axis=alt.Axis(labelLimit=360))
+    bars = alt.Chart(df).mark_bar(size=16, cornerRadiusEnd=4, color=LINE).encode(
+        y=y, x=alt.X("share:Q", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", values=QUARTERS, title="share of answers")),
+        tooltip=["outcome:N", "questions:Q", alt.Tooltip("share:Q", format=".0%")])
+    text = bars.mark_text(align="left", dx=6).encode(text=alt.Text("share:Q", format=".0%"))
+    st.altair_chart((bars + text).properties(height=170), width="stretch")
+    replied = [r for r in unanswerable if "declined" in r]
+    if replied:
+        declined = sum(r["declined"] for r in replied)
+        st.metric("Unanswerable questions declined", f"{declined} of {len(replied)}",
+                  help="Questions about something the documents never mention: a good system says it doesn't know.")
+
+
 def results(st: Any, rows: Any, **_: Any) -> None:
     import pandas as pd
 
@@ -473,32 +603,63 @@ def results(st: Any, rows: Any, **_: Any) -> None:
     if not scored:
         st.info("No scoring yet: score a system's results against a golden set (Compare tab, or `bench score`).")
         return
-    run = st.selectbox("Scoring", scored)
+    run = st.selectbox("Scoring", scored, format_func=describe)
     found = rows(evaluate.RUNS / run / "results.jsonl")
-    kinds = sorted({r["type"] for r in found})
-    cols = st.columns(3)
-    kind = cols[0].multiselect("Types", kinds, default=kinds)
-    misses = cols[1].checkbox("Misses only (no passage holding the answer in the top 10)")
-    split = cols[2].radio("Split", ["both", "dev", "held-out"], horizontal=True)
-    shown = [r for r in found if r["type"] in kind and (not misses or (r["answerable"] and not r["hit@10"])) and split in ("both", r["split"])]
-    pick = st.dataframe(pd.DataFrame([{"id": r["question_id"], "type": r["type"], "split": r["split"], "question": r["question"],
-                                       "first rank": r.get("first_rank"), **{f"hit@{k}": r.get(f"hit@{k}") for k in evaluate.KS},
-                                       **({"outcome": r.get("outcome") or ("declined" if r.get("declined") else "answered" if "declined" in r else "")}
+    key = "intent" if any("intent" in r for r in found) else "type"
+    groups = sorted({r[key] for r in found if r["answerable"]})
+    cols = st.columns([3, 2])
+    chosen = cols[0].multiselect("Question types" if key == "type" else "Template intents", groups, default=groups)
+    split = cols[1].radio("Split", ["both", "dev", "held-out"], horizontal=True, help=evaluate.GLOSSARY["dev / held-out"])
+    answerable = [r for r in found if r["answerable"] and r[key] in chosen and split in ("both", r["split"])]
+    unanswerable = [r for r in found if not r["answerable"] and split in ("both", r["split"])]
+    if not answerable:
+        st.info("No answerable questions in this view.")
+        return
+    n = len(answerable)
+    tiles = st.columns(5)
+    for col, k in zip(tiles, (1, 5, 10)):
+        hit = sum(bool(r["first_rank"]) and r["first_rank"] <= k for r in answerable)
+        col.metric(f"hit@{k}", f"{hit / n:.0%}", help=f"The share of questions where a passage holding the answer was among the first {k} "
+                   f"returned; 95% interval {evaluate.between(*evaluate.wilson(hit, n))}.")
+    tiles[3].metric("MRR", f"{sum(r['rr'] for r in answerable) / n:.2f}", help=evaluate.GLOSSARY["MRR"])
+    tiles[4].metric("Questions", n, help="Answerable questions in this view; unanswerable ones are reported apart.")
+    st.info(f"**How to read it.** {evaluate.worked_example(answerable)}")
+    with st.expander("Glossary"):
+        st.markdown("\n".join(f"- **{term}**: {meaning}." for term, meaning in evaluate.GLOSSARY.items()))
+    scored_charts(st, answerable, key, chosen)
+    answer_charts(st, answerable, unanswerable)
+
+    st.subheader("Each question")
+    misses = st.checkbox("Only questions not answered in the first ten results")
+    shown = [r for r in answerable + unanswerable if not misses or (r["answerable"] and not r["hit@10"])]
+    pick = st.dataframe(pd.DataFrame([{"id": r["question_id"], key: r.get(key), "split": r["split"], "question": r["question"],
+                                       "found at": evaluate.bucket(r["first_rank"]) if r["answerable"] else "(unanswerable)",
+                                       **({"outcome": r.get("outcome") or ("declined" if r.get("declined") else "answered anyway" if "declined" in r else "")}
                                           if any("answer" in x for x in found) else {})} for r in shown]),
                         hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row")
     if pick.selection.rows:
-        r = shown[pick.selection.rows[0]]
-        st.markdown("**Golden answer:** " + (r.get("golden_answer") or "(none: the library can't answer this)"))
-        for quote in r["expected"]:
-            st.info(quote)
-        if "answer" in r:
-            st.markdown(f"**The system's answer:** {r['answer'] or '(empty)'}" + (f"  \n*{r['outcome']}*" if r.get("outcome") else ""))
-        st.markdown("**What it returned** (green: holds the answer; ● used for the answer)")
-        for p in r["passages"]:
-            source = p.get("source") or {}
-            head = f"{p['rank']}. {'● ' if p.get('used') else ''}{source.get('pdf', '')} p{(source.get('pages') or ['?'])[0]}" + (
-                f" · {p['score']:.3f}" if isinstance(p.get("score"), (int, float)) else "")
-            (st.success if p.get("holds") else st.write)(f"{head}: {' '.join(p.get('text', '').split())[:500]}")
+        question_detail(st, shown[pick.selection.rows[0]])
+
+
+def question_detail(st: Any, r: dict[str, Any]) -> None:
+    """One scored question: the golden answer and quote, the system's answer, and every passage it returned, the ones
+    holding the answer in green with the quote and the answer marked inside."""
+    from bench.verify import find
+    st.markdown("**Golden answer:** " + (r.get("golden_answer") or "(none: the documents can't answer this)"))
+    for quote in r["expected"]:
+        st.caption(f"Written from: \"{' '.join(quote.split())}\"")
+    if "answer" in r:
+        st.markdown(f"**The system's answer:** {r['answer'] or '(empty)'}" + (f"  \n*{r['outcome']}*" if r.get("outcome") else ""))
+    st.markdown(f"**What it returned** ({len(r['passages'])} passages kept; green holds the answer, ● marks the ones its answer used)")
+    for p in r["passages"]:
+        source, text = p.get("source") or {}, p.get("text", "")
+        marks = [(a, b, "fact f2", "the evidence quote") for q in r["expected"] if (hit := find(q, text)) for a, b in [hit]]
+        marks += [(a, b, "ans", "the answer") for part in (r.get("golden_answer") or "").split(";") if (hit := find(part.strip(), text)) for a, b in [hit]]
+        head = (f"{p['rank']}. {'● ' if p.get('used') else ''}{source.get('pdf', '')} p{(source.get('pages') or ['?'])[0]}"
+                + (f" · score {p['score']:.3f}" if isinstance(p.get("score"), (int, float)) else ""))
+        with st.container(border=True):
+            st.markdown(("✅ " if p.get("holds") else "") + head)
+            st.markdown(PAINT + painted(text, marks if p.get("holds") else []), unsafe_allow_html=True)
 
 
 FIELDS = """| Field | What it does | Who reads it |
@@ -658,10 +819,11 @@ def compare(st: Any, rows: Any, **_: Any) -> None:
     kept = list(reversed(evaluate.runs()))
     if len(kept) >= 2:
         cols = st.columns(2)
-        a = cols[0].selectbox("Run A", kept, index=1)
-        b = cols[1].selectbox("Run B", kept, index=0)
+        a = cols[0].selectbox("Run A", kept, index=1, format_func=describe)
+        b = cols[1].selectbox("Run B", kept, index=0, format_func=describe)
         if st.button("Compare"):
             try:
+                compared(st, a, b)
                 st.markdown(evaluate.compare(a, b))
             except config.BenchError as exc:
                 st.error(str(exc))

@@ -116,6 +116,60 @@ def with_intervals(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+BUCKETS = ("1st", "2nd-3rd", "4th-5th", "6th-10th", "not in the top 10")  # where the first passage holding the answer came
+GLOSSARY = {
+    "hit@k": "the share of questions where a passage holding the answer was among the first k the system returned",
+    "MRR": "the mean of 1 / the rank of the first such passage (1 if it came first, 1/2 if second, 0 if never): one number for how high it comes",
+    "95% interval": "the range the true rate likely lies in, given how many questions were asked: fewer questions, wider range",
+    "dev / held-out": "one section in 5 is held out with every question touching it; tune a system on dev and report held-out",
+    "answer right": "the system's answer holds every part of the golden answer word for word; rewording counts as wrong, so this is a floor",
+}
+
+
+def bucket(first_rank: int | None) -> str:
+    """Where the first passage holding the answer came: one of BUCKETS."""
+    if not first_rank or first_rank > 10:
+        return BUCKETS[4]
+    return BUCKETS[0] if first_rank == 1 else BUCKETS[1] if first_rank <= 3 else BUCKETS[2] if first_rank <= 5 else BUCKETS[3]
+
+
+def hit_curve(answerable: list[dict[str, Any]], ks: range = range(1, 11)) -> list[dict[str, Any]]:
+    """hit@k for k = 1…10 with its 95% interval: how the share found grows as you read further down the results."""
+    n = len(answerable)
+    out = []
+    for k in ks:
+        found = sum(bool(r["first_rank"]) and r["first_rank"] <= k for r in answerable)
+        low, high = wilson(found, n)
+        out.append({"k": k, "rate": found / n if n else 0.0, "low": low, "high": high, "n": n})
+    return out
+
+
+def between(low: float, high: float) -> str:
+    """An interval in words: 'between 88% and 96%'."""
+    return f"between {low:.0%} and {high:.0%}"
+
+
+def ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def worked_example(answerable: list[dict[str, Any]]) -> str | None:
+    """How to read the numbers, told with a question of this scoring: one found 2nd or 3rd if any, else 1st, else a miss."""
+    pick = (next((r for r in answerable if r["first_rank"] in (2, 3)), None) or next((r for r in answerable if r["first_rank"] == 1), None)
+            or next(iter(answerable), None))
+    if pick is None:
+        return None
+    rank = pick["first_rank"]
+    if not rank:
+        return (f"For \"{pick['question']}\" no returned passage held the answer, so it counts as a miss for every hit@k and its "
+                "reciprocal rank is 0.")
+    counted = [f"hit@{k}" for k in KS if rank <= k]
+    missed = [f"hit@{k}" for k in KS if rank > k]
+    return (f"For \"{pick['question']}\" the first passage holding the answer came {ordinal(rank)}, so it counts for "
+            f"{', '.join(counted)}" + (f" but not {', '.join(missed)}" if missed else "") + f"; its reciprocal rank is 1/{rank} = {1 / rank:.2f}. "
+            "hit@k is the share of questions that count, and MRR the mean of these reciprocal ranks.")
+
+
 def test_set_id(questions: list[dict[str, Any]]) -> str:
     """One id for the exact set of questions: it changes when any question is added, removed or changed."""
     return uid(sorted(q.get("uid", "") for q in questions))
@@ -245,6 +299,11 @@ def report_lines(scored: list[dict[str, Any]], header: dict[str, Any], results: 
     if not answerable:
         return lines + ["No answerable questions to score."]
     tables = retrieval_tables(answerable)
+    found1, found10 = (sum(bool(r["first_rank"]) and r["first_rank"] <= k for r in answerable) for k in (1, 10))
+    lines += ["## In short", "",
+              f"For {found1 / len(answerable):.0%} of the {len(answerable)} answerable questions the first passage returned held the answer "
+              f"({between(*wilson(found1, len(answerable)))}); for {found10 / len(answerable):.0%} one of the first ten did "
+              f"({between(*wilson(found10, len(answerable)))}).", "", f"How to read it: {worked_example(answerable)}", ""]
     lines += ["## Finding the passage that holds the answer", "",
               "hit@k: the share of questions where a passage holding the answer is among the first k returned (hit@5 = 0.90 "
               "means 9 questions in 10). rr: 1 / the rank of the first such passage, 0 if none (MRR when averaged). 95%: the "
@@ -279,6 +338,7 @@ def report_lines(scored: list[dict[str, Any]], header: dict[str, Any], results: 
                       f"{statistics.median(r['top_score'] for r in unanswerable):.3f}, against {median:.3f} for answerable questions; "
                       f"{confident} of {len(unanswerable)} score at least that median, where the search looks as sure of having no answer "
                       "as of a real one.", ""]
+    lines += ["## Glossary", "", *[f"- **{term}**: {meaning}." for term, meaning in GLOSSARY.items()], ""]
     misses = [r for r in answerable if r["first_rank"] is None or r["first_rank"] > 10]
     lines += [f"## Misses: {len(misses)} of {len(answerable)} questions had no passage holding the answer in the top 10", ""]
     for r in misses[:60]:

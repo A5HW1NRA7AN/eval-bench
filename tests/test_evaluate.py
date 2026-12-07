@@ -74,6 +74,8 @@ def test_bench_score_reads_passages_answers_and_used_ranks(isolated):
     report = (folder / "report.md").read_text()
     assert "4 of 5 answerable questions have a line" in report and "1 lines with a uid not in the golden set" in report
     assert "| all | 5 | 0.40 | 0.60 | 0.60 | 0.60 | 0.50 |" in report and "1 of 1 were declined" in report
+    assert "For 40% of the 5 answerable questions the first passage returned held the answer (between 12% and 77%)" in report
+    assert 'How to read it: For "question u1" the first passage holding the answer came 2nd' in report and "## Glossary" in report
     manifest = json.loads((folder / "manifest.json").read_text())
     assert manifest["golden"]["id"] == "abc" and manifest["scoring"]["rule"] == "containment" and folder.name in evaluate.scored_runs()
 
@@ -109,3 +111,17 @@ def test_compare_matches_runs_by_content_id_keeps_sets_apart_and_tests_the_chang
     assert "## Found in the top 10 by 20261102-new only: 1\n\n- s:u2 (general direct)" in text
     assert evaluate.runs() == ["20261101-old", "20261102-new"] and evaluate.scored_runs() == ["20261102-new"]
     assert evaluate.mcnemar([0.0] * 10, [1.0] * 10) < 0.01 and evaluate.mcnemar([1.0, 0.0], [0.0, 1.0]) == 1.0
+
+
+def test_plain_words_for_the_numbers():
+    from bench.evaluate import BUCKETS, between, bucket, hit_curve, ordinal, worked_example
+    assert [bucket(r) for r in (1, 2, 3, 4, 5, 6, 10, 11, None)] == [BUCKETS[0], BUCKETS[1], BUCKETS[1], BUCKETS[2], BUCKETS[2],
+                                                                    BUCKETS[3], BUCKETS[3], BUCKETS[4], BUCKETS[4]]
+    rows = [{"question": "When?", "first_rank": 2}, {"question": "How much?", "first_rank": 1}, {"question": "Who?", "first_rank": None}]
+    curve = hit_curve(rows)
+    assert [round(c["rate"], 2) for c in curve[:3]] == [0.33, 0.67, 0.67] and curve[-1]["n"] == 3 and curve[0]["low"] < 0.33 < curve[0]["high"]
+    assert between(0.8812, 0.9649) == "between 88% and 96%" and [ordinal(n) for n in (1, 2, 3, 4, 11, 22)] == ["1st", "2nd", "3rd", "4th", "11th", "22nd"]
+    assert worked_example(rows) == ('For "When?" the first passage holding the answer came 2nd, so it counts for hit@3, hit@5, hit@10 but not '
+                                    "hit@1; its reciprocal rank is 1/2 = 0.50. hit@k is the share of questions that count, and MRR the mean "
+                                    "of these reciprocal ranks.")
+    assert worked_example([rows[2]]).endswith("its reciprocal rank is 0.") and worked_example([]) is None

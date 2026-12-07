@@ -161,10 +161,10 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 | PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
 | Review | per track, PDF and section: the text with each fact in its own colour, answers underlined and rejections dotted red; a card per fact and question with why the agents chose it, and buttons to approve it, mark it wrong or needing a fix, with a note. Never shows search results |
 | Templates | final templates and drafts with their generation numbers; edit, draft from PDFs, revise and finalise; switches and a section's templates |
-| Results | a scoring's questions: the rank of the first passage holding the answer, the outcome, and the passages returned, those holding the answer marked |
+| Results | a scoring in plain words: headline tiles (hover for what each means), a worked example from the run, where the answer was found per type or intent, how the share found grows down the results, hit@5 per type with its range, a chatbot's answer outcomes and declines; then each question with the passages returned, the quote and answer marked |
 | Configure | groups of PDFs, and the question types and word lists |
 | Agent calls | the latest calls, each with its prompt and output |
-| Compare | two scorings side by side, and scoring a results file against a golden set |
+| Compare | two scorings' curves on the questions both scored, with which differences are larger than chance; and scoring a results file against a golden set |
 
 The sidebar picks the workspace and the model, shows whether the 31B endpoint is up and what is running, and has a Stop button that works like Ctrl-C. The UI only reads `data/`: every change runs as the matching `bench` command, under the same lock as the command line.
 
