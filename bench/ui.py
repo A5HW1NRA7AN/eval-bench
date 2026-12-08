@@ -199,14 +199,12 @@ def main() -> None:
                     st.session_state["ws"] = new
                     st.rerun()
         use(name)
-        st.caption(f"31B endpoint: {'up' if up else 'down (it is off at night)'}")
-        provider = st.radio("Model for LLM stages", ["gemma", "ollama"], index=0 if up else 1,
-                            help="gemma: the self-hosted 31B (primary); ollama: the local 12B fallback. Rows record their model.")
+        provider = st.radio("Model", ["gemma", "ollama"], index=0 if up else 1,
+                            format_func=lambda p: f"31B ({'up' if up else 'down'})" if p == "gemma" else "12B (local)")
         running = busy()
-        st.caption(f"PDFs: `{config.PDF_DIR.relative_to(config.ROOT)}` · data: `{config.DATA_DIR.relative_to(config.ROOT)}`")
         if running:
             st.warning(f"Running: {running}")
-            if st.button("Stop it"):
+            if st.button("Stop"):
                 stop(running)
                 st.rerun()
         else:
@@ -228,6 +226,8 @@ def main() -> None:
 
 
 def overview(st: Any, rows: Any, **_: Any) -> None:
+    import json
+
     import pandas as pd
 
     from bench import checks, evaluate, export, facts, questions, segments, templates
@@ -242,18 +242,25 @@ def overview(st: Any, rows: Any, **_: Any) -> None:
     if st.button("Run all checks"):
         st.dataframe(pd.DataFrame([{"stage": s, "ok": "✓" if ok else "✗", "check": n, "detail": d}
                                    for s, cs in checks.all_checks().items() for n, ok, d in cs]), hide_index=True, width="stretch")
-    if scored := evaluate.scored_runs():
-        st.caption(f"The latest scoring: {scored[-1]}")
-        st.markdown((evaluate.RUNS / scored[-1] / "report.md").read_text())
-    else:
-        st.info("No scoring yet: write a golden set (Pipeline tab), then score a system's results against it (Compare tab).")
+    if scored := list(reversed(evaluate.scored_runs())):
+        st.subheader("Scorings")
+        table = []
+        for run in scored:
+            m, stats = json.loads((evaluate.RUNS / run / "manifest.json").read_text()), evaluate.RUNS / run / "stats.json"
+            every = json.loads(stats.read_text())["retrieval"]["type"][0] if stats.exists() else {}
+            g = m["golden"]
+            table.append({"scoring": m.get("name", run), "track": g["track"] + (f" ({', '.join(g['templates'])})" if g.get("templates") else ""),
+                          "when": m.get("time", "")[:16].replace("T", " "), "questions": every.get("n"),
+                          **{k: every.get(k) for k in ("hit@1", "hit@5", "hit@10")}, "MRR": every.get("rr")})
+        st.dataframe(pd.DataFrame(table).style.format({m: "{:.0%}" for m in ("hit@1", "hit@5", "hit@10")} | {"MRR": "{:.2f}"}, na_rep=""),
+                     hide_index=True, width="stretch")
 
 
 def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -> None:
     from bench import export
-    st.write("Each button runs the `bench` command in the background, under the data lock: one writing command at a time.")
-    doc = st.text_input("Only PDFs whose file name contains (facts, questions, template questions)")
-    force = st.checkbox("Force: redo rows that are already current (questions and template questions)")
+    cols = st.columns([3, 1])
+    doc = cols[0].text_input("PDF filter", placeholder="part of a file name")
+    force = cols[1].checkbox("Force redo")
     cols = st.columns(5)
     for k, (label, args) in enumerate(STAGES.items()):
         if cols[k % 5].button(label, disabled=bool(running), width="stretch"):
@@ -271,14 +278,12 @@ def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -
 
         tail(config.DATA_DIR / "ui" / log_name)
     st.subheader("Golden sets")
-    st.write("A golden set holds one track: the general questions, or the questions of the templates you pick, never both. "
-             "Each export is kept in data/golden/; an unchanged set reuses its files.")
     from bench.templates import templates
     cols = st.columns([1, 2, 1, 1])
     track = cols[0].radio("Track", ["general", "templates"], horizontal=True)
-    chosen = cols[1].multiselect("Templates (all switched-on ones if none)", sorted(templates()), disabled=track != "templates")
-    approved = cols[2].checkbox("Approved only", help="Only the facts and questions you approved in review")
-    if cols[3].button("Write golden set", disabled=bool(running), width="stretch"):
+    chosen = cols[1].multiselect("Templates", sorted(templates()), placeholder="all switched on", disabled=track != "templates", key="golden-templates")
+    approved = cols[2].checkbox("Approved only")
+    if cols[3].button("Write", disabled=bool(running), width="stretch"):
         ok, out = now(["golden", "--track", track, *(["--templates", ",".join(chosen)] if chosen and track == "templates" else []),
                        *(["--approved-only"] if approved else [])])
         (st.success if ok else st.error)(out)
@@ -287,11 +292,8 @@ def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -
         a, b = st.columns([4, 1])
         a.caption(path.name)
         b.download_button("Download", path.read_bytes(), file_name=path.name, key=f"dl-{path.name}")
-    st.subheader("Downloads")
     if export.WORKBOOK.exists():
         st.download_button("Workbook (.xlsx)", export.WORKBOOK.read_bytes(), file_name=export.WORKBOOK.name)
-    else:
-        st.caption("Workbook: not made yet")
 
 
 def pdfs(st: Any, rows: Any, running: str | None, **_: Any) -> None:
@@ -308,19 +310,16 @@ def pdfs(st: Any, rows: Any, running: str | None, **_: Any) -> None:
         number = cols[1].number_input("Page", min(numbers), max(numbers), min(numbers))
         page = next((x for x in pages if x["file_name"] == name and x["page"] == number), None)
         if page:
-            st.caption(f"Printed page {page.get('printed')}; status: {page.get('status', 'garbled' if page.get('garbled') else 'text')}")
+            st.caption(f"Printed page {page.get('printed')} · {page.get('status', 'garbled' if page.get('garbled') else 'text')}")
             left, right = st.columns(2)
-            left.text_area("Clean text (what the stages read)", page["text"], height=300)
-            right.text_area("Raw text (as extracted)", page.get("raw_text", ""), height=300)
-    if not config.WORKSPACE:
-        st.caption("New PDFs are best tried in a workspace: on main, a new PDF changes which terms the library never mentions, "
-                   "so every group's general questions would be planned again.")
-    uploads = st.file_uploader("Add PDFs to this workspace", type="pdf", accept_multiple_files=True, disabled=bool(running))
+            left.text_area("Clean text", page["text"], height=300)
+            right.text_area("Raw text", page.get("raw_text", ""), height=300)
+    uploads = st.file_uploader("Add PDFs", type="pdf", accept_multiple_files=True, disabled=bool(running))
     if uploads and st.button("Save PDFs"):
         config.PDF_DIR.mkdir(parents=True, exist_ok=True)
         for up in uploads:
             (config.PDF_DIR / Path(up.name).name).write_bytes(up.getvalue())
-        st.success(f"Saved {len(uploads)}. Run 1 Segment (Pipeline tab) to read them in.")
+        st.success(f"Saved {len(uploads)} PDFs")
 
 
 VERDICTS = (("✓ Approve", "approved"), ("✗ Wrong", "wrong"), ("⚠ Needs fix", "needs-fix"), ("Clear", "clear"))
@@ -332,11 +331,11 @@ def judge(st: Any, uid: str, item_id: str, reviews: dict[str, dict], earlier: di
     so you can review during a run). A verdict given to an earlier version at the same id is shown beside it."""
     mine = reviews.get(uid, {})
     if not mine and (old := earlier.get(item_id)) and old[0] != uid:
-        st.caption(f"An earlier version at {item_id} was reviewed: {SHOWN.get(old[1]['verdict'], old[1]['verdict'])} · "
-                   f"\"{old[1]['text'][:120]}\"" + (f" · note: {old[1]['note']}" if old[1].get("note") else ""))
+        st.caption(f"Earlier version: {SHOWN.get(old[1]['verdict'], old[1]['verdict'])} · \"{old[1]['text'][:120]}\""
+                   + (f" · {old[1]['note']}" if old[1].get("note") else ""))
     cols = st.columns([4, 1, 1, 1, 1])
     note = cols[0].text_input("Note", value=mine.get("note", ""), key=f"note-{uid}", label_visibility="collapsed",
-                              placeholder=SHOWN.get(mine.get("verdict"), "not reviewed") + " · note (optional)")
+                              placeholder=SHOWN.get(mine.get("verdict"), "not reviewed") + " · note")
     for col, (label, verdict) in zip(cols[1:], VERDICTS):
         if col.button(label, key=f"{verdict}-{uid}", disabled=verdict == "clear" and not mine,
                       type="primary" if mine.get("verdict") == verdict else "secondary"):
@@ -350,11 +349,8 @@ def review(st: Any, rows: Any, **_: Any) -> None:
     from bench import export, facts, questions, segments, templates
     used = [s for s in rows(segments.SEGMENTS) if s["use_for_questions"]]
     if not used:
-        st.info("No sections yet: run 1 Segment.")
+        st.info("No sections yet")
         return
-    st.write("Check by hand what the agents took from each section. Each fact has its own colour in the text, its answers are "
-             "underlined, and red dots mark what the audit rejected (hover for why). Your verdicts are saved by `bench review` "
-             "and carried into golden sets; they never change what is generated. No search result is shown here.")
     cols = st.columns([1, 2, 2, 3])
     track = cols[0].radio("Track", ["general", "templates"])
     tmpl_rows = templates.pdf_rows()
@@ -385,20 +381,19 @@ def review(st: Any, rows: Any, **_: Any) -> None:
         asked = [q for q in here["questions"] if q["template"] in chosen]
         all_items = [x["uid"] for x in templates.current_questions("facts") + templates.current_questions() if x["template"] in chosen]
         cat = next((r["sections"].get(sid) for r in tmpl_rows if r["file_name"] == pdf_name), None)
-        st.caption(f"This section's templates: {', '.join(cat['templates']) or 'none'} (decided by {cat['by']})" if cat else
-                   "This section has no template row yet: run Template questions.")
+        st.caption(f"Templates: {', '.join(cat['templates']) or 'none'} ({cat['by']})" if cat else "Templates: not run yet")
 
     shown_items = [f["uid"] for f in kept] + [q["uid"] for q in asked]
     done_here = sum(u in reviews for u in shown_items)
     done_all = sum(u in reviews for u in all_items)
     cols = st.columns(2)
-    cols[0].progress(done_here / len(shown_items) if shown_items else 0.0, text=f"This section: {done_here} of {len(shown_items)} reviewed")
-    cols[1].progress(done_all / len(all_items) if all_items else 0.0, text=f"The whole {track} track: {done_all} of {len(all_items)} reviewed")
+    cols[0].progress(done_here / len(shown_items) if shown_items else 0.0, text=f"Section: {done_here} of {len(shown_items)} reviewed")
+    cols[1].progress(done_all / len(all_items) if all_items else 0.0, text=f"Track: {done_all} of {len(all_items)} reviewed")
     if said := st.session_state.pop("said-r", None):
         st.error(said)
 
     number = {f["fact_id"]: k for k, f in enumerate(kept, start=1)}
-    focus = st.selectbox("Outline", ["nothing"] + [f"F{number[f['fact_id']]}: {f['claim'][:80]}" for f in kept]
+    focus = st.selectbox("Highlight", ["nothing"] + [f"F{number[f['fact_id']]}: {f['claim'][:80]}" for f in kept]
                          + [f"{q['question_id']}: {q['question'][:80]}" for q in asked])
     spans = []
     for f in kept:
@@ -415,6 +410,7 @@ def review(st: Any, rows: Any, **_: Any) -> None:
 
     left, right = st.columns([3, 2])
     with left:
+        st.caption("colour: fact · underline: answer · red dots: rejected (hover for details)")
         st.markdown(PAINT + painted(section["text"], spans), unsafe_allow_html=True)
     with right:
         by_fact = {f["fact_id"]: [] for f in kept}
@@ -431,19 +427,19 @@ def review(st: Any, rows: Any, **_: Any) -> None:
                            + (f" · brief: {f['brief']}" if f.get("brief") else ""))
                 else:
                     why = f"{f.get('kind', '')} · topic: {f.get('topic', '')}"
-                st.caption(f"Why: {why} · pages {f['pages'][0]}-{f['pages'][-1]} · AI reviewer: {f.get('review', {}).get('verdict', '-')}")
+                st.caption(f"{why} · pages {f['pages'][0]}-{f['pages'][-1]} · AI reviewer: {f.get('review', {}).get('verdict', '-')}")
                 judge(st, f["uid"], f["fact_id"], reviews, earlier)
                 for q in by_fact[f["fact_id"]]:
                     question_card(st, q, track, reviews, earlier)
         if elsewhere:
             with st.container(border=True):
-                st.markdown("**Questions that pair this section with another**")
+                st.markdown("**Across sections**")
                 for q in elsewhere:
                     question_card(st, q, track, reviews, earlier)
         rejected = [("fact", x.get("claim", ""), x["reason"]) for x in rejected_facts] + [("question", x["question"], x["reason"]) for x in rejected_q]
-        with st.expander(f"Rejected by the regex audit ({len(rejected)})"):
+        with st.expander(f"Rejected ({len(rejected)})"):
             for what, text, reason in rejected:
-                st.markdown(f"- *{what}:* {text}  \n  **why:** {reason}")
+                st.markdown(f"- *{what}:* {text}  \n  {reason}")
 
 
 def find_in(quote: str, text: str) -> tuple[int, int] | None:
@@ -460,8 +456,8 @@ def question_card(st: Any, q: dict[str, Any], track: str, reviews: dict[str, dic
            + (f" · {plan['replaces']} → {plan['absent_term']}" if plan.get("absent_term") else "")) if track == "general" else (
         f"{q['template']}.{q['intent']} · subject {q['subject']}")
     review = q.get("review", {})
-    st.caption(f"Why: {why} · facts {', '.join(q['fact_ids'])} · AI reviewer: {review.get('verdict', '-')}"
-               + (f" ({review['reason']})" if review.get("reason") else "") + (f" · repaired after: {q['repair_of']}" if q.get("repair_of") else ""))
+    st.caption(f"{why} · facts {', '.join(q['fact_ids'])} · AI reviewer: {review.get('verdict', '-')}"
+               + (f" ({review['reason']})" if review.get("reason") else "") + (f" · repair of: {q['repair_of']}" if q.get("repair_of") else ""))
     judge(st, q["uid"], q["question_id"], reviews, earlier)
 
 
@@ -485,8 +481,7 @@ def compared(st: Any, a: str, b: str) -> None:
     names = [describe(a), describe(b)]
     curve = pd.DataFrame([{**c, "run": name, "95% interval": evaluate.between(c["low"], c["high"])}
                           for name, k in zip(names, (ka, kb)) for c in evaluate.hit_curve([k[u] for u in both])])
-    st.caption(f"The {len(both)} answerable questions both runs scored: the share answered within the first k results. The higher line finds "
-               "answers sooner; the table below says which differences are larger than chance.")
+    st.subheader(f"hit@k on the {len(both)} questions both scored")
     color = alt.Color("run:N", scale=alt.Scale(domain=names, range=list(PAIR)), legend=alt.Legend(title=None, orient="top", labelLimit=420))
     base = alt.Chart(curve).encode(x=alt.X("k:Q", scale=alt.Scale(domain=[1, 10]), axis=alt.Axis(tickCount=10, title="results read (k)")),
                                    y=alt.Y("rate:Q", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", values=QUARTERS, title="answer found in the first k")),
@@ -523,8 +518,6 @@ def scored_charts(st: Any, answerable: list[dict[str, Any]], key: str, groups: l
                          for g in groups for i, b in enumerate(evaluate.BUCKETS)])
     dist["share"] = dist["questions"] / dist.groupby(label)["questions"].transform("sum").clip(lower=1)
     st.subheader("Where the answer was found")
-    st.caption(f"One bar per {label}, split by where the first passage holding the answer came in the results. The more dark blue on "
-               "the left, the sooner it was found; grey means it wasn't in the first ten. Best first.")
     st.altair_chart(alt.Chart(dist).mark_bar(size=18).encode(
         y=alt.Y(f"{label}:N", sort=order, title=None),
         x=alt.X("share:Q", stack="normalize", axis=alt.Axis(format="%", values=QUARTERS, title="share of questions")),
@@ -536,9 +529,7 @@ def scored_charts(st: Any, answerable: list[dict[str, Any]], key: str, groups: l
 
     curve = pd.DataFrame(evaluate.hit_curve(answerable))
     curve["95% interval"] = [evaluate.between(lo, hi) for lo, hi in zip(curve["low"], curve["high"])]
-    st.subheader("How many are found as you read further down")
-    st.caption("Left to right: the share of questions whose answer is in the first result, the first two, and so on to the first ten. "
-               "The shaded band is the 95% interval: the true rate likely lies inside it.")
+    st.subheader("hit@k")
     base = alt.Chart(curve).encode(x=alt.X("k:Q", scale=alt.Scale(domain=[1, 10]), axis=alt.Axis(tickCount=10, title="results read (k)")))
     st.altair_chart((base.mark_area(opacity=0.12, color=LINE).encode(y=alt.Y("low:Q", scale=alt.Scale(domain=[0, 1]),
                                                                             axis=alt.Axis(format="%", values=QUARTERS, title="answer found in the first k")), y2="high:Q")
@@ -555,8 +546,6 @@ def scored_charts(st: Any, answerable: list[dict[str, Any]], key: str, groups: l
                       "questions": len(mine), "95% interval": evaluate.between(low, high)})
     five = pd.DataFrame(rows5).sort_values("hit@5", ascending=False)
     st.subheader(f"hit@5 by {label}")
-    st.caption(f"The share of each {label}'s questions answered within the first five results, best first. The thin line is the 95% "
-               f"interval; a * marks fewer than {evaluate.SMALL} questions, so read those as rough.")
     y = alt.Y(f"{label}:N", sort=list(five[label]), title=None)
     bars = alt.Chart(five).mark_bar(size=16, cornerRadiusEnd=4, color=LINE).encode(
         y=y, x=alt.X("hit@5:Q", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%", values=QUARTERS, title="hit@5")),
@@ -564,7 +553,7 @@ def scored_charts(st: Any, answerable: list[dict[str, Any]], key: str, groups: l
     rule = alt.Chart(five).mark_rule(color="#666666").encode(y=y, x="low:Q", x2="high:Q")
     text = alt.Chart(five).mark_text(align="left", dx=6).encode(y=y, x="high:Q", text=alt.Text("hit@5:Q", format=".0%"))
     st.altair_chart((bars + rule + text).properties(height=30 * len(groups) + 40), width="stretch")
-    with st.expander("These numbers as a table"):
+    with st.expander("Table"):
         st.dataframe(five.drop(columns=["low", "high"]).style.format({"hit@5": "{:.0%}"}), hide_index=True, width="stretch")
 
 
@@ -577,9 +566,7 @@ def answer_charts(st: Any, answerable: list[dict[str, Any]], unanswerable: list[
     answered = [r for r in answerable if "outcome" in r]
     if not answered:
         return
-    st.subheader("The chatbot's answers")
-    st.caption("Each answer is right when it holds every part of the golden answer word for word, and grounded when it came from a passage "
-               "holding that answer. A correct answer in other words counts as wrong, so the right share is a floor.")
+    st.subheader("Answers")
     df = pd.DataFrame([{"outcome": o, "questions": sum(r["outcome"] == o for r in answered)} for o in evaluate.OUTCOMES])
     df["share"] = df["questions"] / len(answered)
     y = alt.Y("outcome:N", sort=list(evaluate.OUTCOMES), title=None, axis=alt.Axis(labelLimit=360))
@@ -591,8 +578,7 @@ def answer_charts(st: Any, answerable: list[dict[str, Any]], unanswerable: list[
     replied = [r for r in unanswerable if "declined" in r]
     if replied:
         declined = sum(r["declined"] for r in replied)
-        st.metric("Unanswerable questions declined", f"{declined} of {len(replied)}",
-                  help="Questions about something the documents never mention: a good system says it doesn't know.")
+        st.metric("Unanswerable questions declined", f"{declined} of {len(replied)}")
 
 
 def results(st: Any, rows: Any, **_: Any) -> None:
@@ -601,7 +587,7 @@ def results(st: Any, rows: Any, **_: Any) -> None:
     from bench import evaluate
     scored = list(reversed(evaluate.scored_runs()))
     if not scored:
-        st.info("No scoring yet: score a system's results against a golden set (Compare tab, or `bench score`).")
+        st.info("No scorings yet")
         return
     run = st.selectbox("Scoring", scored, format_func=describe)
     found = rows(evaluate.RUNS / run / "results.jsonl")
@@ -609,28 +595,24 @@ def results(st: Any, rows: Any, **_: Any) -> None:
     groups = sorted({r[key] for r in found if r["answerable"]})
     cols = st.columns([3, 2])
     chosen = cols[0].multiselect("Question types" if key == "type" else "Template intents", groups, default=groups)
-    split = cols[1].radio("Split", ["both", "dev", "held-out"], horizontal=True, help=evaluate.GLOSSARY["dev / held-out"])
+    split = cols[1].radio("Split", ["both", "dev", "held-out"], horizontal=True)
     answerable = [r for r in found if r["answerable"] and r[key] in chosen and split in ("both", r["split"])]
     unanswerable = [r for r in found if not r["answerable"] and split in ("both", r["split"])]
     if not answerable:
-        st.info("No answerable questions in this view.")
+        st.info("No answerable questions here")
         return
     n = len(answerable)
     tiles = st.columns(5)
     for col, k in zip(tiles, (1, 5, 10)):
         hit = sum(bool(r["first_rank"]) and r["first_rank"] <= k for r in answerable)
-        col.metric(f"hit@{k}", f"{hit / n:.0%}", help=f"The share of questions where a passage holding the answer was among the first {k} "
-                   f"returned; 95% interval {evaluate.between(*evaluate.wilson(hit, n))}.")
-    tiles[3].metric("MRR", f"{sum(r['rr'] for r in answerable) / n:.2f}", help=evaluate.GLOSSARY["MRR"])
-    tiles[4].metric("Questions", n, help="Answerable questions in this view; unanswerable ones are reported apart.")
-    st.info(f"**How to read it.** {evaluate.worked_example(answerable)}")
-    with st.expander("Glossary"):
-        st.markdown("\n".join(f"- **{term}**: {meaning}." for term, meaning in evaluate.GLOSSARY.items()))
+        col.metric(f"hit@{k}", f"{hit / n:.0%}", help=f"95% interval: {evaluate.between(*evaluate.wilson(hit, n))}")
+    tiles[3].metric("MRR", f"{sum(r['rr'] for r in answerable) / n:.2f}")
+    tiles[4].metric("Questions", n)
     scored_charts(st, answerable, key, chosen)
     answer_charts(st, answerable, unanswerable)
 
-    st.subheader("Each question")
-    misses = st.checkbox("Only questions not answered in the first ten results")
+    st.subheader("Questions")
+    misses = st.checkbox("Misses only (not in the top 10)")
     shown = [r for r in answerable + unanswerable if not misses or (r["answerable"] and not r["hit@10"])]
     pick = st.dataframe(pd.DataFrame([{"id": r["question_id"], key: r.get(key), "split": r["split"], "question": r["question"],
                                        "found at": evaluate.bucket(r["first_rank"]) if r["answerable"] else "(unanswerable)",
@@ -647,10 +629,10 @@ def question_detail(st: Any, r: dict[str, Any]) -> None:
     from bench.verify import find
     st.markdown("**Golden answer:** " + (r.get("golden_answer") or "(none: the documents can't answer this)"))
     for quote in r["expected"]:
-        st.caption(f"Written from: \"{' '.join(quote.split())}\"")
+        st.caption(f"Quote: \"{' '.join(quote.split())}\"")
     if "answer" in r:
-        st.markdown(f"**The system's answer:** {r['answer'] or '(empty)'}" + (f"  \n*{r['outcome']}*" if r.get("outcome") else ""))
-    st.markdown(f"**What it returned** ({len(r['passages'])} passages kept; green holds the answer, ● marks the ones its answer used)")
+        st.markdown(f"**System's answer:** {r['answer'] or '(empty)'}" + (f"  \n*{r['outcome']}*" if r.get("outcome") else ""))
+    st.markdown(f"**Passages** ({len(r['passages'])}) · ✅ holds the answer · ● used in the answer")
     for p in r["passages"]:
         source, text = p.get("source") or {}, p.get("text", "")
         marks = [(a, b, "fact f2", "the evidence quote") for q in r["expected"] if (hit := find(q, text)) for a, b in [hit]]
@@ -662,28 +644,10 @@ def question_detail(st: Any, r: dict[str, Any]) -> None:
             st.markdown(PAINT + painted(text, marks if p.get("holds") else []), unsafe_allow_html=True)
 
 
-FIELDS = """| Field | What it does | Who reads it |
-|---|---|---|
-| `description` | the kind of document | the orchestrator (categorising, planning), readers, writers |
-| `subject` | what a question is about, with an example | readers |
-| `signals`, `min_density` | words frequent in this kind of document | the orchestrator's map, and the fallback rule |
-| `guidance` | what to look for and what to skip (template or intent) | readers, the plan, the extractor; writers for the template's |
-| `styles` | which question types to write, and how many per fact | which writers run |
-| intent `description` | what the question asks | the orchestrator, readers, the extractor |
-| intent `kind`, `shape` | a value (figure, with its answer shape) or an explanation | the extractor; the audit checks the shape |
-| intent `cues` | words written where the intent is stated | the audit only (code): a fact needs one near its quote |
-| intent `examples` | questions a farmer would ask, with `{subject}` | writers |"""
-
-
 def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -> None:
     import pandas as pd
 
     from bench import segments, templates
-    st.write("A template tells the agents what to find in one kind of document and what to ask about it. Runs use the "
-             "**final** templates (templates/final/); **drafts** (templates/drafts/) are written by the agent or by you, reviewed "
-             "here, and finalised when ready.")
-    with st.expander("What each field steers"):
-        st.markdown(FIELDS)
     try:
         tmpls, topics, made = templates.templates(), templates.load_topics(), templates.pdf_rows()
     except config.BenchError as exc:
@@ -703,7 +667,6 @@ def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: A
                                 "sections": numbers[n]["sections"], "facts": numbers[n]["facts"], "questions": numbers[n]["questions"],
                                 "rejected by the audit": numbers[n]["rejected"]} for n, t in tmpls.items()]
                               + [{"template": f"{n} (draft)"} for n in templates.drafts()]), hide_index=True, width="stretch")
-    st.caption("Generation numbers only: a template is judged on what it finds and keeps, never on how a search does on its questions.")
 
     def change(args: list[str], text: str | None = None) -> None:
         st.session_state["said-t"] = now(args, text)
@@ -714,8 +677,7 @@ def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: A
         label = st.selectbox("Template", [f"{kind}: {n}" for kind, n in files])
         kind, name = label.split(": ")
         path = (templates.TEMPLATES_DIR if kind == "final" else templates.DRAFTS_DIR) / f"{name}.toml"
-        text = st.text_area("TOML", path.read_text(), height=480, key=f"edit-{label}", disabled=kind == "final",
-                            help="A final template is read-only here: Revise copies it to drafts, where you edit it.")
+        text = st.text_area("TOML", path.read_text(), height=480, key=f"edit-{label}", disabled=kind == "final")
         try:
             parsed = templates.parse(text, name)
             st.success(f"Valid: {len(parsed.intents)} intents ({', '.join(parsed.intents)})")
@@ -725,27 +687,24 @@ def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: A
         if kind == "draft":
             if cols[0].button("Save draft", disabled=bool(running)):
                 change(["templates", "save", name, "-"], text)
-            if cols[1].button("Finalise: runs use it", disabled=bool(running)):
+            if cols[1].button("Finalise", disabled=bool(running)):
                 change(["templates", "finalise", name])
                 st.rerun()
-        elif cols[0].button("Revise: copy to drafts", disabled=bool(running) or name in templates.drafts()):
+        elif cols[0].button("Revise as a draft", disabled=bool(running) or name in templates.drafts()):
             change(["templates", "revise", name])
             st.rerun()
     if said := st.session_state.pop("said-t", None):
         (st.success if said[0] else st.error)(said[1] or "done")
 
-    st.subheader("Draft a template from PDFs")
-    st.caption("An agent reads the PDFs' sections (and their text, when it fits the model's budget) and the final templates, and "
-               "drafts a new template. Code keeps only the cue words and signals the PDFs use. Review it above, then finalise.")
+    st.subheader("New draft from a PDF")
     cols = st.columns([2, 3, 1])
-    new_name = cols[0].text_input("New template's name", placeholder="e.g. breeding")
-    doc = cols[1].selectbox("From PDFs whose name contains", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))])
-    if cols[2].button("Draft it", disabled=bool(running) or not new_name or not doc):
+    new_name = cols[0].text_input("Name", placeholder="e.g. breeding", key="draft-name")
+    doc = cols[1].selectbox("PDF", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))], key="draft-pdf")
+    if cols[2].button("Draft", disabled=bool(running) or not new_name or not doc):
         st.session_state["log"] = str(start(["templates", "draft", new_name, "--doc", doc], provider))
-        st.info("Drafting in the background: its log is in the Pipeline tab. It appears above when done.")
+        st.info("Drafting: log in the Pipeline tab")
 
     st.subheader("Switches")
-    st.caption("Switches apply to this workspace (data/topics.json). The next Template questions run redoes what they affect.")
     for tname, t in tmpls.items():
         on = templates.is_on(topics, tname, t)
         cols = st.columns([1, 4])
@@ -764,11 +723,10 @@ def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: A
         cols = st.columns([2, 3, 1])
         sid = cols[0].selectbox("Section", used)
         current = topics["sections"].get(sid)
-        names = cols[1].multiselect("Templates (empty: none)", list(tmpls), default=current or [],
-                                    help="Your override. 'Let the orchestrator decide' removes it.")
+        names = cols[1].multiselect("Templates", list(tmpls), default=current or [], placeholder="none", key="section-templates")
         if cols[2].button("Save", disabled=bool(running)):
             change(["templates", "assign", sid, ",".join(names) or "none"])
-        if current is not None and cols[2].button("Let the orchestrator decide", disabled=bool(running)):
+        if current is not None and cols[2].button("Auto", disabled=bool(running)):
             change(["templates", "assign", sid, "auto"])
 
 
@@ -781,19 +739,18 @@ def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
     def change(args: list[str]) -> None:
         st.session_state["said"] = now(args)
 
-    st.subheader("Groups of PDFs for multi-hop questions")
-    st.caption("Facts of PDFs in one group may be paired across PDFs; a PDF in no group is paired only within itself.")
+    st.subheader("Multi-hop groups")
     if topics["groups"]:
         st.dataframe(pd.DataFrame([{"group": g, "pdfs": ", ".join(ps)} for g, ps in topics["groups"].items()]), hide_index=True)
     cols = st.columns([2, 4, 1])
     gname = cols[0].text_input("Group")
-    members = cols[1].multiselect("PDFs (none: remove the group)", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))],
+    members = cols[1].multiselect("PDFs", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))],
                                   default=topics["groups"].get(gname, []))
     if cols[2].button("Save group", disabled=bool(running) or not gname):
         change(["group", gname, ",".join(members) or "none"])
     if said := st.session_state.pop("said", None):
         (st.success if said[0] else st.error)(said[1] or "done")
-    with st.expander("Question types (question_types.toml) and word lists (vocab.toml): edit the files"):
+    with st.expander("question_types.toml and vocab.toml"):
         st.code(config.QUESTION_TYPES.read_text(), language="toml")
         st.code(questions.VOCAB.read_text(), language="toml")
 
@@ -803,7 +760,6 @@ def agent_calls(st: Any, rows: Any, **_: Any) -> None:
 
     from bench import llm
     trace = list(reversed(tail_rows(llm.TRACE, TRACE_TAIL)))
-    st.caption(f"The latest {len(trace)} agent calls in data/trace.jsonl, newest first; select one to see its prompt and output.")
     pick = st.dataframe(pd.DataFrame([{"time": t["time"], "role": t["role"], "label": t["label"], "model": t["model"], "seconds": t["seconds"],
                                        "in": t.get("input_tokens"), "out": t.get("output_tokens"), "error": t.get("error")} for t in trace]),
                         hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row")
@@ -827,18 +783,15 @@ def compare(st: Any, rows: Any, **_: Any) -> None:
                 st.markdown(evaluate.compare(a, b))
             except config.BenchError as exc:
                 st.error(str(exc))
-    st.subheader("Score a system's results against a golden set")
-    st.caption('A JSONL file with one line per golden question: {"uid": "...", "passages": [text or {"text", "source", "score"}, ...] best '
-               'first, and for a chatbot "answer" and "used" (the 1-based ranks it used). A passage holds the answer when it holds the '
-               f"evidence quote (or a run of {evaluate.WINDOW} of its words) and a span of the answer; a question with no line is a miss.")
+    st.subheader("Score a results file")
     goldens = sorted(export.GOLDEN.glob("golden-qa_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not goldens:
-        st.info("Write a golden set first (Pipeline tab).")
+        st.info("No golden sets yet")
         return
     cols = st.columns(3)
     golden = cols[0].selectbox("Golden set", [p.name for p in goldens])
-    name = cols[1].text_input("Name (e.g. dense, chatbot)")
-    decline = cols[2].text_input("Its 'no answer' phrase", "I don't know")
+    name = cols[1].text_input("Name", placeholder="e.g. dense, chatbot", key="score-name")
+    decline = cols[2].text_input("Decline phrase", "I don't know")
     upload = st.file_uploader("Results file", type=["jsonl"])
     if upload and st.button("Score it"):
         target = config.DATA_DIR / "ui" / Path(upload.name).name
