@@ -241,4 +241,4 @@ vocab.toml              word lists that absent terms come from
 
 ## Contributing
 
-Every feature or fix goes on its own branch and reaches `main` through a pull request. Each change is checked by CI (lint and the offline tests) and records what changed and why. The steps are in [SETUP.md](SETUP.md#15-contributing).
+Every feature or fix goes on its own branch and reaches the integration branch `golden-qa-generator` through a pull request; `main` holds the last stable version. Each change is checked by CI (lint and the offline tests) and records what changed and why. The steps are in [SETUP.md](SETUP.md#15-contributing).

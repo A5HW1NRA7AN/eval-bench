@@ -1,3 +1,5 @@
+<!-- Base branch: golden-qa-generator. main only takes merges from golden-qa-generator. -->
+
 ## What changed
 
 ## Why
@@ -7,6 +9,7 @@
 - [ ] `uv run pytest`
 - [ ] `uvx ruff check --select F,E9 bench tests`
 - [ ] `uv run bench check`
+- [ ] Pipeline runs used a workspace (`BENCH_WORKSPACE`), not the root `data/`
 
 ## Effect on the benchmark
 
