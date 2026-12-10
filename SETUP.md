@@ -284,25 +284,25 @@ CI runs the lint and the tests on every push and pull request (`.github/workflow
 
 ## 15. Contributing
 
-Every change goes on its own branch and reaches `main` through a pull request, so each feature or fix has one place that records what changed, why, and how it was checked.
+Every change goes on its own branch and reaches the integration branch `golden-qa-generator` through a pull request, so each feature or fix has one place that records what changed, why, and how it was checked. `main` holds the last stable version, for demos. It changes only when `golden-qa-generator` is merged into it at a stable point.
 
-1. **Branch from an up-to-date `main`.** Prefix the name with what the change is: `feature/`, `fix/`, `docs/` or `chore/`.
+1. **Branch from an up-to-date `golden-qa-generator`.** Prefix the name with what the change is: `feature/`, `fix/`, `docs/` or `chore/`.
    ```bash
-   git switch main && git pull
+   git switch golden-qa-generator && git pull
    git switch -c feature/<short-name>
    ```
-2. **Make the change and check it** with the three commands in [§14](#14-tests).
+2. **Make the change and check it** with the three commands in [§14](#14-tests). Run the pipeline only in a workspace (`BENCH_WORKSPACE=<name>`, [§8](#8-workspaces)). `pdfs/` and `data/` are git-ignored and shared by every branch, so the root ones stay the demo's.
 3. **Commit only the files you mean to.** Name them instead of using `git add -A`, and look at `git status` first: `.env` files and PDFs are git-ignored, but a key saved under another name would not be.
    ```bash
    git add <files>
    git commit -m "<what changed, and why>"
    git push -u origin feature/<short-name>
    ```
-4. **Open a pull request** on GitHub, or with `gh pr create`. Its template asks what changed, why, how it was checked and how it affects the benchmark. CI runs on it.
-5. **Merge when CI is green** with *Squash and merge*, so `main` gets one commit per pull request. Then delete the branch:
+4. **Open a pull request into `golden-qa-generator`**, on GitHub or with `gh pr create --base golden-qa-generator`. Its template asks what changed, why, how it was checked and how it affects the benchmark. CI runs on it.
+5. **Merge when CI is green** with *Squash and merge*, so `golden-qa-generator` gets one commit per pull request. Then delete the branch:
    ```bash
-   git switch main && git pull
-   git branch -d feature/<short-name>
+   git switch golden-qa-generator && git pull
+   git branch -D feature/<short-name>
    ```
 
 Every change keeps the project's rules:
