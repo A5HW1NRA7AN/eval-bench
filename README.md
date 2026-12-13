@@ -24,7 +24,7 @@ LLM agents read the PDFs, extract facts and write questions about them. A **rege
 
 | | |
 |---|---|
-| **Input** | PDFs: books, booklets, handbooks, statistical reports, scheme documents |
+| **Input** | PDFs in English with a text layer: books, booklets, handbooks, statistical reports, scheme documents |
 | **Output** | Golden sets, one per track (facts and questions with their evidence and your verdicts, as JSON and CSV in `data/golden/`), a workbook of everything (`bench.xlsx`), and a scored report for each system you test |
 | **Models** | Gemma 4 31B (self-hosted, the primary model) or Gemma 4 12B on Ollama (the local fallback) |
 | **Systems under test** | Any search system or chatbot, from a results file of the passages (and answers) it returned: `bench score` |
@@ -55,7 +55,7 @@ PDFs ──► segment ──┬──► facts ──► questions ──► go
 
 | # | Stage | What happens | Agents | Output in `data/` |
 |---|---|---|---|---|
-| 1 | `segment` | Reads each PDF's text in reading order (tables row by row), removes headers, page numbers and junk pages, and cuts it into sections along its printed table of contents | TOC reader | `segments.jsonl` |
+| 1 | `segment` | Reads each PDF's text in reading order (tables row by row), removes headers, page numbers and unreadable pages, and cuts it into sections along its structure: its printed table of contents, else its bookmarks or headings, else runs of pages | TOC reader | `segments.jsonl` |
 | 2 | `facts` | Reads each section in parts of about 12,000 characters. One agent picks searchable topics, one points at the sentences that state each, one reviews. Code cuts the quote from those sentences | planner, extractor, reviewer | `facts.jsonl` |
 | 3 | `questions` | Code lists which facts suit each question type. An orchestrator plans which question each fact (or pair of facts) gets, writers write them, and a draft the audit rejects goes back to its writer once | orchestrator, a writer per type, reviewer | `questions.jsonl` |
 | 3b | `templates run` | The same, aimed at what people ask about a kind of document: symptoms, vaccination, scheme benefits, growth figures | orchestrator, readers, extractors, writers | `templates.jsonl` |
@@ -67,7 +67,13 @@ PDFs ──► segment ──┬──► facts ──► questions ──► go
 <details>
 <summary><b>More on each stage</b></summary>
 
-**1. segment.** Page text comes from PyMuPDF's layout engine. Running headers, page numbers, stray glyphs and junk OCR pages are removed, and every page gets a status (text, image only, garbled, broken font, blank). An agent reads the printed table of contents; code checks each entry against the TOC text and finds it in the body to work out the page offset. Each top-level entry becomes a section (one longer than 30,000 characters is cut at its sub-entries), and every page belongs to exactly one section. A PDF without a usable TOC becomes one section. Front matter, boilerplate (preface, abbreviations), back matter (annexures, references, glossary, index), covers and sections under 500 characters get no questions.
+**1. segment.** Page text comes from PyMuPDF's layout engine. Running headers, page numbers and stray glyphs are removed, and every page gets a status: text, image only, blank, garbled (a bad OCR layer), broken font, old font (Indian-language text typed in an old font, which reads as Latin junk) or not English. Pages with unreadable text are left out; the captions on image-only pages are kept. Each PDF is cut along the first structure it has:
+- its **printed table of contents**: an agent reads it; code checks each entry against the TOC text and finds it in the body to work out the page offset;
+- without one, if the PDF holds more than 30,000 characters (a smaller one stays one section): its **bookmarks** (the PDF's outline), if it has three or more top-level entries;
+- the **headings** the layout engine marked (not captions or reference lines), with short pieces joined to at least 6,000 characters;
+- else **runs of pages** of about 30,000 characters.
+
+Each top-level entry becomes a section (one longer than 30,000 characters is cut at its sub-entries, and one still longer than 60,000 into runs of pages), and every page belongs to exactly one section. Front matter (in a large PDF without a TOC, everything before the page printed 1, when a contents page or a heading such as Foreword shows it is front matter), boilerplate (preface, abbreviations), back matter (annexures, references, glossary, index), covers and sections under 500 characters get no questions. So that no PDF crowds out the others, a section whose text is 80% or more in a larger PDF (an older edition, say) is left out as a duplicate, and each PDF gives questions from at most 300,000 characters of its sections, taken in a fixed order (`MAX_PDF_CHARS`). `data/ingest.jsonl` records, per PDF, its page statuses, how it was cut, and how many sections were used and left out; `data/segments.jsonl` gives each section's reason.
 
 **2. facts.** A section gets one fact per 3,000 characters (3 to 15), shared evenly across its parts so the facts cover all of it.
 - The **planner** sees numbered paragraphs and picks topics, each a *figure* (one value) or an *explanation* (a procedure, list, comparison or rule).
@@ -211,7 +217,8 @@ The report opens with the result in one sentence and a worked example from the r
 - **Questions are close to their passages.** BM25 beating embeddings shows the questions still borrow the PDFs' wording, so these scores flatter any search. Real users' questions will be harder.
 - **Matching is word for word.** A passage that states the same fact in other words, and an answer that rewords the golden one, count as misses: the scores are lower bounds.
 - **The audit checks wording, not sense.** Some multi-hop pairs join two unrelated needs, and some unanswerable questions swap in an implausible term.
-- **English only**, for now.
+- **English PDFs with a text layer only**, for now. Pages in an Indian script or an old Indian font, and scans (there is no OCR), are detected and left out.
+- **Large PDFs are covered in part.** Each PDF gives questions from at most 300,000 characters of its sections, so a 3,000-page book contributes a sample of its chapters.
 
 ## Repository layout
 
@@ -220,8 +227,8 @@ bench/                  the pipeline, one flat package
   cli.py                the bench command
   config.py             settings from .env, file locations, per-model defaults
   llm.py                the LLM behind every agent (Ollama or Gemma 4), caching and tracing
-  pdf.py                clean page text from PyMuPDF's layout engine
-  segments.py           stage 1: sections along the table of contents
+  pdf.py                clean page text, page statuses and headings from PyMuPDF's layout engine
+  segments.py           stage 1: sections along each PDF's structure; duplicates and the per-PDF budget
   facts.py              stage 2: the fact agents
   questions.py          question candidates: eligible facts, pairs, absent terms
   orchestrator.py       stage 3 and templates run: plan, write, repair, review

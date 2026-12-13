@@ -15,6 +15,7 @@ from functools import lru_cache
 from itertools import pairwise
 from typing import Any
 
+from bench.pdf import INDIC_SCRIPT
 from bench.pdf import NUMBER as NUMERIC_TOKEN
 from bench.segments import sentences
 
@@ -32,8 +33,7 @@ VARIANTS = {"'": "['‘’`]", "‘": "['‘’`]", "’": "['‘’`]", '"': "[
             "-": "[-‐‑–—]", "‐": "[-‐‑–—]", "–": "[-‐‑–—]", "—": "[-‐‑–—]"}
 STOPWORDS = {"what", "which", "when", "where", "does", "should", "with", "from", "that", "this", "have", "their",
              "they", "into", "about", "after", "before", "much", "many", "used", "your", "there", "than"}
-# Questions are English only for now: no Indian-script characters and no romanized-Hindi words.
-INDIC_SCRIPT = re.compile(r"[\u0900-\u0DFF]")  # Devanagari to Sinhala, Gujarati included
+# Questions are English only for now: no Indian-script characters (INDIC_SCRIPT) and no romanized-Hindi words.
 HINGLISH = {"kitna", "kitni", "kitne", "kya", "kyu", "kyon", "kaise", "kaisa", "kaun", "kaunsa", "kaunse", "kaunsi",
             "kab", "kahan", "hai", "hain", "hota", "hoti", "hote", "chahiye", "karna", "karne", "karein", "dena",
             "mein", "nahi", "nahin", "bhi", "aur", "doodh", "bhains", "gaay", "bakri", "chara", "wala", "wali", "jyada"}

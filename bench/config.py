@@ -25,6 +25,7 @@ FACT_CHARS = 3_000  # a segment gets one fact per this many characters of text..
 MIN_FACTS = 3  # ...but at least this many...
 MAX_FACTS = 15  # ...and at most this many
 PART_CHARS = 12_000  # the fact agents read a segment in parts this size, so its facts cover all of it
+MAX_PDF_CHARS = 300_000  # characters of segments one PDF may give questions from (MAX_PDF_CHARS in .env; 0: no cap)
 OUTPUT_TOKENS = 4096  # cap on each LLM answer
 REQUEST_TIMEOUT = 300  # seconds: one deadline per LLM request, across the SDK's retries
 MAX_RETRIES = 2  # retries of a failed LLM request by the OpenAI SDK
@@ -98,6 +99,7 @@ class Settings:
     ollama_url: str
     concurrency: int = 1  # LLM calls at once
     orchestrator_text_chars: int = 0  # PDF text one orchestrator call may read beside its map
+    max_pdf_chars: int = MAX_PDF_CHARS  # characters of segments one PDF may give questions from (0: no cap)
 
 
 @lru_cache(maxsize=1)
@@ -111,10 +113,11 @@ def settings() -> Settings:
     try:
         concurrency = int(env("LLM_CONCURRENCY") or profile["concurrency"])
         text_chars = int(env("ORCHESTRATOR_TEXT_CHARS") or profile["orchestrator_text_chars"])
+        pdf_chars = int(env("MAX_PDF_CHARS") or MAX_PDF_CHARS)
     except ValueError as exc:
-        raise BenchError(f"LLM_CONCURRENCY and ORCHESTRATOR_TEXT_CHARS must be whole numbers ({exc})") from exc
-    if concurrency < 1 or text_chars < 0:
-        raise BenchError("LLM_CONCURRENCY must be at least 1 and ORCHESTRATOR_TEXT_CHARS at least 0")
+        raise BenchError(f"LLM_CONCURRENCY, ORCHESTRATOR_TEXT_CHARS and MAX_PDF_CHARS must be whole numbers ({exc})") from exc
+    if concurrency < 1 or text_chars < 0 or pdf_chars < 0:
+        raise BenchError("LLM_CONCURRENCY must be at least 1, ORCHESTRATOR_TEXT_CHARS and MAX_PDF_CHARS at least 0")
     ollama_url = env("OLLAMA_URL", "http://localhost:11434/v1")
     if provider == "ollama":
         url, key, model = ollama_url, "ollama", env("OLLAMA_MODEL", "gemma4:12b")  # Ollama ignores the key
@@ -130,4 +133,5 @@ def settings() -> Settings:
         ollama_url=ollama_url,
         concurrency=concurrency,
         orchestrator_text_chars=text_chars,
+        max_pdf_chars=pdf_chars,
     )

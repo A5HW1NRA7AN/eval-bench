@@ -153,7 +153,7 @@ def tail_rows(path: Path, n: int) -> list[dict[str, Any]]:
         f.seek(0, 2)
         size = f.tell()
         f.seek(max(size - 4_000_000, 0))
-        lines = f.read().decode(errors="replace").splitlines()[1 if size > 4_000_000 else 0 :]
+        lines = f.read().decode(errors="replace").split("\n")[1 if size > 4_000_000 else 0 :]  # see pdf.read_jsonl
     rows = []
     for line in lines[-n - 1 :]:
         try:
@@ -230,10 +230,10 @@ def overview(st: Any, rows: Any, **_: Any) -> None:
 
     import pandas as pd
 
-    from bench import checks, evaluate, export, facts, questions, segments, templates
+    from bench import checks, evaluate, export, facts, pdf, questions, segments, templates
     segs = rows(segments.SEGMENTS)
     cols = st.columns(6)
-    cols[0].metric("PDFs", len(list(config.PDF_DIR.glob("*.pdf"))))
+    cols[0].metric("PDFs", len(pdf.pdf_files()))
     cols[1].metric("Sections", len(segs), f"{sum(s['use_for_questions'] for s in segs)} for questions", delta_color="off")
     cols[2].metric("Facts", sum(len(r["facts"]) for r in rows(facts.FACTS)))
     cols[3].metric("General questions", sum(len(r["questions"]) for r in questions.question_rows()))
@@ -300,9 +300,15 @@ def pdfs(st: Any, rows: Any, running: str | None, **_: Any) -> None:
     import pandas as pd
 
     from bench import pdf, segments
-    found, pages, segs = sorted(config.PDF_DIR.glob("*.pdf")), rows(pdf.PAGES), rows(segments.SEGMENTS)
-    st.dataframe(pd.DataFrame([{"pdf": p.name, "MB": round(p.stat().st_size / 1e6, 1), "pages": sum(x["file_name"] == p.name for x in pages),
-                                "sections": sum(s["file_name"] == p.name for s in segs)} for p in found]), hide_index=True, width="stretch")
+    found, pages, segs = pdf.pdf_files(), rows(pdf.PAGES), rows(segments.SEGMENTS)
+    ingest, table = {r["file_name"]: r for r in rows(segments.INGEST)}, []
+    for p in found:
+        r, mine = ingest.get(p.name), [x for x in pages if x["file_name"] == p.name]
+        table.append({"pdf": p.name, "MB": round(p.stat().st_size / 1e6, 1), "pages": len(mine),
+                      "unreadable pages": sum(x.get("status") not in ("text", "blank") for x in mine),
+                      "cut along": r and r.get("segmented_by"), "sections": sum(s["file_name"] == p.name for s in segs),
+                      "used": r and r.get("used_for_questions"), "left out": r and r.get("duplicates", 0) + r.get("over_budget", 0)})
+    st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
     if pages:
         cols = st.columns([3, 1])
         name = cols[0].selectbox("Page text: PDF", sorted({x["file_name"] for x in pages}))
@@ -647,7 +653,7 @@ def question_detail(st: Any, r: dict[str, Any]) -> None:
 def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -> None:
     import pandas as pd
 
-    from bench import segments, templates
+    from bench import pdf, segments, templates
     try:
         tmpls, topics, made = templates.templates(), templates.load_topics(), templates.pdf_rows()
     except config.BenchError as exc:
@@ -699,7 +705,7 @@ def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: A
     st.subheader("New draft from a PDF")
     cols = st.columns([2, 3, 1])
     new_name = cols[0].text_input("Name", placeholder="e.g. breeding", key="draft-name")
-    doc = cols[1].selectbox("PDF", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))], key="draft-pdf")
+    doc = cols[1].selectbox("PDF", [p.name for p in pdf.pdf_files()], key="draft-pdf")
     if cols[2].button("Draft", disabled=bool(running) or not new_name or not doc):
         st.session_state["log"] = str(start(["templates", "draft", new_name, "--doc", doc], provider))
         st.info("Drafting: log in the Pipeline tab")
@@ -733,7 +739,7 @@ def templates_tab(st: Any, rows: Any, running: str | None, provider: str, **_: A
 def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
     import pandas as pd
 
-    from bench import questions, templates
+    from bench import pdf, questions, templates
     topics = templates.load_topics()
 
     def change(args: list[str]) -> None:
@@ -744,7 +750,7 @@ def configure(st: Any, rows: Any, running: str | None, **_: Any) -> None:
         st.dataframe(pd.DataFrame([{"group": g, "pdfs": ", ".join(ps)} for g, ps in topics["groups"].items()]), hide_index=True)
     cols = st.columns([2, 4, 1])
     gname = cols[0].text_input("Group")
-    members = cols[1].multiselect("PDFs", [p.name for p in sorted(config.PDF_DIR.glob("*.pdf"))],
+    members = cols[1].multiselect("PDFs", [p.name for p in pdf.pdf_files()],
                                   default=topics["groups"].get(gname, []))
     if cols[2].button("Save group", disabled=bool(running) or not gname):
         change(["group", gname, ",".join(members) or "none"])
