@@ -10,14 +10,14 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from bench.config import PDF_DIR, BenchError, question_types
+from bench.config import BenchError, question_types
 from bench.facts import FACTS, fact_budget
 from bench.facts import fingerprint as facts_fingerprint
 from bench.orchestrator import fingerprint as template_fingerprint
 from bench.orchestrator import material, question_fingerprint, question_units
-from bench.pdf import PAGES, read_jsonl
+from bench.pdf import PAGES, pdf_files, read_jsonl
 from bench.questions import QUESTIONS, absent_terms, question_rows, vocab
-from bench.segments import INGEST, SEGMENTS
+from bench.segments import INGEST, MAX_SECTION_CHARS, SEGMENTS
 from bench.templates import categorised, drafts, load_topics, pdf_rows, row_problems, templates
 from bench.templates import current_questions as current_template_questions
 from bench.templates import inputs as template_inputs
@@ -38,27 +38,36 @@ def check_segment() -> list[Check]:
     by_pdf: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for p in pages:
         by_pdf[p["file_name"]].append(p)
-    pdfs = {path.name for path in PDF_DIR.glob("*.pdf")}
+    pdfs = {path.name for path in pdf_files()}
     text = {(p["file_name"], p["page"]): p["text"] for p in pages}
     expected = {(p["file_name"], p["page"]) for p in pages if p["text"].strip() and not p["garbled"]}
     seen = Counter((s["file_name"], span["page"]) for s in segments for span in s["page_spans"])
     twice, lost = [k for k, n in seen.items() if n > 1], sorted(expected - set(seen))
     misplaced = [s["segment_id"] for s in segments for span in s["page_spans"]
-                 if s["text"][span["start"] : span["end"]] != text[(s["file_name"], span["page"])]]
-    used = sum(s["use_for_questions"] for s in segments)
+                 if s["text"][span["start"] : span["end"]] != text.get((s["file_name"], span["page"]))]  # .get: pages saved since
+    used = [s for s in segments if s["use_for_questions"]]
+    repeated = sorted(sid for sid, n in Counter(s["segment_id"] for s in segments).items() if n > 1)
+    oversized = [s["segment_id"] for s in used if len(s["text"]) > MAX_SECTION_CHARS and s["pages"][0] < s["pages"][1]]
+    unread = Counter(p.get("status", "garbled") for p in pages if p.get("status") != "text")
     ingest = {r["file_name"]: r for r in read_jsonl(INGEST, missing_ok=True)}
-    no_toc = [name for name, r in ingest.items() if r.get("segmented_by") != "TOC"]
-    textless = sum(n for r in ingest.values() for status, n in r["status"].items() if status != "text")
+    cut = Counter(r.get("segmented_by") for r in ingest.values())
+    mostly = sorted(name for name, r in ingest.items() if r["status"].get("text", 0) < (r["pages"] - r["status"].get("blank", 0)) / 2)
+    gone = Counter(s["left_out"].split(" of ")[0] for s in segments if "left_out" in s)
     return [
         ("every PDF in pdfs/ is extracted", set(by_pdf) == pdfs,
-         f"{len(pdfs)} PDFs, {len(pages)} pages, {sum(p['garbled'] for p in pages)} junk-OCR pages left out"),
+         f"{len(pdfs)} PDFs, {len(pages)} pages; without usable text: "
+         + (", ".join(f"{n} {status}" for status, n in unread.most_common()) or "none")),
         ("every page with text is in exactly one segment", not twice and not lost,
-         f"{len(segments)} segments, {used} used for questions" + (f"; twice: {twice[:3]}" if twice else "")
+         f"{len(segments)} segments, {len(used)} used for questions" + (f"; twice: {twice[:3]}" if twice else "")
          + (f"; in none: {lost[:3]}" if lost else "")),
         ("page positions point at each page's text", not misplaced, ", ".join(sorted(set(misplaced))[:3]) or "ok"),
+        ("segment ids are unique", not repeated, ", ".join(repeated[:3]) or "ok"),
+        (f"no used segment of two or more pages is longer than {MAX_SECTION_CHARS:,} characters", not oversized,
+         ", ".join(oversized[:3]) or "ok"),
         ("the ingest report covers every PDF", set(ingest) == set(by_pdf),
-         f"{textless} pages without usable text (see data/ingest.jsonl)"
-         + (f"; cut without a TOC: {', '.join(no_toc)}" if no_toc else "; every PDF cut along its TOC")),
+         "cut along: " + ", ".join(f"{way} {n}" for way, n in cut.most_common())
+         + ("; left out: " + ", ".join(f"{n} {why}" for why, n in gone.most_common()) if gone else "")
+         + (f"; mostly unreadable: {len(mostly)} PDFs ({', '.join(mostly[:3])}{'...' if len(mostly) > 3 else ''})" if mostly else "")),
     ]
 
 

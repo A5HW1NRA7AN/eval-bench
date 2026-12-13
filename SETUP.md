@@ -62,12 +62,27 @@ cp .env.example .env
 | `LLM_REASONING` | `none` | the `reasoning_effort` sent to the model; leave it empty to send none |
 | `LLM_CONCURRENCY` | per model, see [§9](#9-choose-the-model) | LLM calls at once |
 | `ORCHESTRATOR_TEXT_CHARS` | per model, see [§9](#9-choose-the-model) | how much PDF text the template orchestrator may read |
+| `MAX_PDF_CHARS` | `300000` | characters of sections one PDF may give questions from (its first section is always taken), see [§4](#4-add-pdfs); `0` means no cap |
 
 ## 4. Add PDFs
 
-Copy the PDFs into `pdfs/`. The folder is git-ignored, so PDFs are never committed.
+Copy the PDFs into `pdfs/` itself, each with its own name: a PDF in a subfolder stops the run. The folder is git-ignored, so PDFs are never committed.
 
-The pipeline reads each PDF's text layer and doesn't run OCR: a page without usable text is marked (image only, garbled, broken font or blank) and left out. A PDF with a printed table of contents is cut into one section per chapter; one without becomes a single section.
+The pipeline reads each PDF's text layer and doesn't run OCR. Every page gets a status; the text of `garbled`, `broken_font`, `legacy_font` and `not_english` pages is left out, and the captions on `image_only` pages are kept:
+
+| Status | The page |
+|---|---|
+| `text` | has text in English |
+| `image_only` | is a scan or a picture, with no text layer |
+| `blank` | has no text |
+| `garbled` | has a bad OCR layer |
+| `broken_font` | extracts as replacement characters |
+| `legacy_font` | is Indian-language text in an old font, which extracts as Latin junk such as `Ãkþwyku{kt` |
+| `not_english` | is in an Indian script, such as Gujarati or Devanagari |
+
+**Sections.** A PDF with a printed table of contents is cut into one section per chapter. Without one, a PDF of up to 30,000 characters stays one section, and a larger one is cut along its bookmarks, else the headings marked in its layout, else runs of pages of about 30,000 characters. A section longer than 60,000 characters is cut into runs of pages.
+
+**What gets questions.** Front matter (in a large PDF without a table of contents, the pages before the page printed 1, when a contents page or a heading such as Foreword shows they are front matter), boilerplate, back matter, covers and very short sections don't. Nor does a section whose text is 80% or more in a larger PDF (an older edition, say), or one past its PDF's budget: each PDF gives questions from at most `MAX_PDF_CHARS` (300,000) characters of sections, taken in a fixed order, so one big book doesn't crowd out the booklets. `bench check segment` shows the totals, and the UI's PDFs tab shows, per PDF, its unreadable pages, how it was cut and how many sections were used and left out; `data/segments.jsonl` gives each section's reason.
 
 ## 5. Run the pipeline
 
@@ -85,7 +100,7 @@ Or run one stage at a time:
 
 | Command | Needs | Writes to `data/` |
 |---|---|---|
-| `uv run bench segment` | the LLM | `pages.jsonl`, `ingest.jsonl`, `segments.jsonl` |
+| `uv run bench segment` | the LLM, for printed tables of contents | `pages.jsonl`, `tocs.jsonl`, `ingest.jsonl`, `segments.jsonl` |
 | `uv run bench facts` | the LLM | `facts.jsonl` |
 | `uv run bench questions` | the LLM | `questions.jsonl` |
 | `uv run bench templates run` | the LLM | `templates.jsonl` |
@@ -97,11 +112,11 @@ Useful options:
 | `--doc <text>` | facts, questions, templates run | only PDFs whose file name contains the text |
 | `--force` | facts, questions, templates run | redo rows that are already current |
 | `--max-facts N` | facts | facts per section (default: one per 3,000 characters, 3–15) |
-| `--refresh` | segment | read every PDF again (new and removed PDFs are picked up anyway) |
+| `--refresh` | segment | extract every PDF's pages again (new, changed and removed PDFs are picked up anyway) |
 | `bench -v <command>` | any | also print each agent's prompt and answer |
 | `bench --no-cache <command>` | any | ask the model again instead of using cached answers |
 
-**Stopping and resuming.** `facts` saves after every section, `questions` after every group of PDFs, and `templates run` after every PDF, so Ctrl-C never loses finished work or corrupts a file. A section that fails (say, the endpoint is down) is left for later; after 3 failures in a row the stage stops. Run the same command again to resume.
+**Stopping and resuming.** `segment` saves after extracting each PDF, `facts` after every section, `questions` after every group of PDFs, and `templates run` after every PDF, so Ctrl-C never loses finished work or corrupts a file. A section that fails (say, the endpoint is down) is left for later; after 3 failures in a row the stage stops. Run the same command again to resume.
 
 Only one writing command runs at a time per data folder.
 
@@ -135,7 +150,8 @@ Every agent call is shown live in the terminal: what it worked on, what it retur
 | `golden/` | every golden set written, as JSON and CSV (see above) |
 | `reviews.json` | your verdicts on facts and questions, by uid |
 | `bench.xlsx` | every stage's output, the scores and the agent calls, as readable sheets |
-| `pages.jsonl`, `ingest.jsonl` | each page's clean text and status; per PDF, how its table of contents was used |
+| `pages.jsonl`, `ingest.jsonl` | each page's clean text, status and marked headings; per PDF, its page statuses, how it was cut, and how many sections were used and left out |
+| `tocs.jsonl` | each printed table of contents that cut its PDF, as the model parsed it, so a re-run on any model cuts the PDF the same way (delete the file to parse them again) |
 | `segments.jsonl` | the sections, with their text, page map and headings |
 | `facts.jsonl` | per section: verified facts, and rejected ones with their reasons |
 | `questions.jsonl` | per group of PDFs: the plan, verified questions with their evidence, and rejected ones |
@@ -158,7 +174,7 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 |---|---|
 | Overview | counts, every check, and every scoring in one table (hit@1, hit@5, hit@10, MRR) |
 | Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes and downloads golden sets |
-| PDFs | each PDF's pages and sections, clean and raw page text, and uploading new PDFs |
+| PDFs | each PDF's pages, unreadable pages, how it was cut, and its sections used and left out; clean and raw page text; uploading new PDFs |
 | Review | per track, PDF and section: the text with each fact in its own colour, answers underlined and rejections dotted red; a card per fact and question with why the agents chose it, and buttons to approve it, mark it wrong or needing a fix, with a note. Never shows search results |
 | Templates | final templates and drafts with their generation numbers; edit, draft from PDFs, revise and finalise; switches and a section's templates |
 | Results | a scoring as tiles and charts: where the answer was found per type or intent, hit@k from 1 to 10, hit@5 per type with its 95% interval, a chatbot's answer outcomes and declines; then each question with the passages returned, the quote and answer marked |
@@ -269,6 +285,7 @@ Questions are matched by content id, and only those both runs scored are compare
 ## 13. Re-runs, caching and fingerprints
 
 - **Cache.** Every LLM answer is cached in `data/cache/`, keyed by model, settings, instructions, schema and prompt, so a re-run asks only what it hasn't asked before. `bench --no-cache <command>` asks again.
+- **Pages and tables of contents.** `segment` extracts a PDF's pages only when the PDF is new or has changed, and keeps each table of contents that cut its PDF in `data/tocs.jsonl`, so a re-run on another model cuts every PDF the same way. A parse too thin to cut its PDF isn't kept, so the next run asks again.
 - **Fingerprints.** Every saved row carries a fingerprint of what made it: prompts, output schemas, question types, settings and the text or facts it came from. A run skips rows whose fingerprint is current and redoes the rest, plus rows whose kept items no longer pass the audit. Editing a prompt or `question_types.toml` redoes exactly what it affects.
 - **Safe stops.** Files are written atomically, so stopping a stage never corrupts one.
 
@@ -320,3 +337,8 @@ Every change keeps the project's rules:
 | On Ollama, agents ignore part of a long prompt | Ollama cuts prompts longer than its context length. Raise it to at least 32K (see [§2](#2-install)). |
 | `the UI needs Streamlit` | Start the UI with the extra: `uv run --extra ui bench ui`. |
 | A change to a prompt or type seems to redo too much | That's the fingerprint: everything that depends on the change is redone. Use `--doc` to limit a run to some PDFs. |
+| `N PDFs sit in subfolders (…)` | Subfolders aren't read. Move every PDF into `pdfs/` itself (or the workspace's `pdfs/`), each with its own name. |
+| `segment ids repeat (…): rename one of …` | Two PDFs' names make the same id, such as `Book A.pdf` and `book_a.pdf`. Rename one. |
+| A PDF's pages are `legacy_font` or `not_english` | They are in an old Indian font or an Indian script, which is left out for now. `bench check segment` lists the PDFs that are mostly unreadable. |
+| A big PDF gives few questions | Each PDF gives questions from at most `MAX_PDF_CHARS` characters (300,000). Raise it in `.env` (or set `0` for no cap), then run `bench segment` again. A larger budget takes more of each PDF; a smaller PDF's copy of a section it now takes is then left out as a duplicate. |
+| `<file>.pdf can't be read (…): repair or remove it` | The file is empty, truncated or password-protected. Replace it with a good copy, or take it out of `pdfs/`. The PDFs extracted before it are kept. |

@@ -302,9 +302,10 @@ def _switch(name: str, intent: str | None, on: bool) -> None:
 def group(name: str = typer.Argument(..., help="The group's name"),
           pdfs: str = typer.Argument(..., help="PDFs, comma-separated parts of their file names; 'none' removes the group")) -> None:
     """Group PDFs whose facts multi-hop questions may pair (data/topics.json); a PDF in no group is paired only within itself."""
+    from bench.pdf import pdf_files
     from bench.templates import load_topics, save_topics
 
-    topics, known = load_topics(), sorted(p.name for p in config.PDF_DIR.glob("*.pdf"))
+    topics, known = load_topics(), [p.name for p in pdf_files()]
     if pdfs == "none":
         topics["groups"].pop(name, None)
     else:

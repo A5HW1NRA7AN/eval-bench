@@ -3,7 +3,7 @@
 import json
 
 from bench import checks, facts
-from bench.pdf import write_jsonl
+from bench.pdf import read_jsonl, write_jsonl
 
 TEXT = "Give the calf colostrum within two hours of birth."
 
@@ -24,7 +24,6 @@ def _data(tmp_path, monkeypatch, fact_start=0):
                              "max_facts": facts.fact_budget(segment), "model": "m", "facts": [fact], "rejected": []}])
     for name, path in paths.items():
         monkeypatch.setattr(checks, name, path)
-    monkeypatch.setattr(checks, "PDF_DIR", tmp_path / "pdfs")
     return paths
 
 
@@ -86,3 +85,10 @@ def test_agent_calls_are_traced_and_the_workbook_has_every_sheet(tmp_path, monke
 def test_a_csv_cell_never_runs_as_a_formula():
     from bench.export import _safe
     assert _safe("=HYPERLINK(1)") == "'=HYPERLINK(1)" and _safe("-0.50") == "'-0.50" and _safe("Milk") == "Milk" and _safe(None) == ""
+
+
+def test_checks_fail_rather_than_crash_when_segments_are_older_than_the_pages(tmp_path, monkeypatch):
+    paths = _data(tmp_path, monkeypatch)
+    write_jsonl(paths["PAGES"], read_jsonl(paths["PAGES"])[:1])  # a stopped `bench segment` saved only some pages
+    results = {name: ok for name, ok, _ in checks.check_segment()}
+    assert not results["page positions point at each page's text"]
