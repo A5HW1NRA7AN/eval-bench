@@ -7,16 +7,17 @@
    and reported as an AI verdict; it never removes a fact.
 4. the regex audit (bench/verify.py) alone decides what is kept.
 
-Output: one line per segment in data/facts.jsonl {segment_id, model, version, fingerprint, max_facts, facts,
-rejected}. The fingerprint covers everything that made the row (prompts, output schemas, settings, the
-segment's text), so a run redoes exactly the rows whose inputs changed, plus rows whose kept facts no longer
-pass the audit. --force redoes everything.
+Output: one line per segment in data/facts.jsonl {segment_id, model, version, fingerprint, max_facts, failed_calls,
+facts, rejected}. The fingerprint covers everything that made the row (prompts, output schemas, settings, the
+segment's text), so a run redoes exactly the rows whose inputs changed, plus rows with failed calls or whose kept
+facts no longer pass the audit. --force redoes everything.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -143,8 +144,8 @@ def fingerprint(segment: dict[str, Any], max_facts: int) -> str:
 def todo(done: dict[str, Any], doc: str | None, force: bool, current: Callable[[dict], str],
          valid: Callable[[dict, dict], bool] = lambda row, segment: True) -> list[dict[str, Any]]:
     """Segments used for questions whose row is missing, was made from other inputs (its fingerprint differs
-    from `current(segment)`), or holds items that no longer pass the audit (`valid`); all of them with --force.
-    Rows of segments no longer used for questions are dropped from `done`."""
+    from `current(segment)`), has failed calls, or holds items that no longer pass the audit (`valid`); all of
+    them with --force. Rows of segments no longer used for questions are dropped from `done`."""
     segments = [s for s in load_segments() if s["use_for_questions"]]
     for gone in done.keys() - {s["segment_id"] for s in segments}:
         del done[gone]
@@ -154,18 +155,28 @@ def todo(done: dict[str, Any], doc: str | None, force: bool, current: Callable[[
 
     def stale(segment: dict[str, Any]) -> bool:
         row = done.get(segment["segment_id"])
-        return force or row is None or row.get("fingerprint") != current(segment) or not valid(row, segment)
+        return (force or row is None or row.get("fingerprint") != current(segment) or bool(row.get("failed_calls"))
+                or not valid(row, segment))
 
     return [s for s in picked if stale(s)]
 
 
+def clock(seconds: float) -> str:
+    """'45s', '12m 05s' or '3h 07m'."""
+    m, s = divmod(round(seconds), 60)
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m {s:02d}s" if m else f"{s}s"
+
+
 def run_each(segments: list[Any], work: Callable[[Any], None], stage: str,
              name: Callable[[Any], str] = lambda segment: segment["segment_id"]) -> None:
-    """Run `work` for each segment (or PDF). A failed one (e.g. the endpoint is down) is reported and left to do,
-    and the stage carries on; it stops after MAX_FAILURES failures in a row. Any failure ends in a BenchError,
-    so `bench run` stops there; finished ones are already saved."""
-    failed, in_a_row = [], 0
-    for segment in segments:
+    """Run `work` for each segment (or group of PDFs, or PDF), each announced as '[k/N] name · elapsed · ETA'. A failed
+    one (e.g. the endpoint is down) is reported and left to do, and the stage carries on; it stops after MAX_FAILURES
+    failures in a row. Any failure ends in a BenchError, so `bench run` stops there; finished ones are already saved."""
+    failed, in_a_row, started = [], 0, time.monotonic()
+    for k, segment in enumerate(segments, start=1):
+        spent = time.monotonic() - started
+        eta = f" · ETA {clock(spent / (k - 1) * (len(segments) - k + 1))}" if k > 1 else ""  # from the average so far
+        llm.console.print(f"[bold]\\[{k}/{len(segments)}] {escape(name(segment))}[/] [dim]· {clock(spent)}{eta}[/]")
         try:
             work(segment)
             in_a_row = 0
@@ -239,10 +250,13 @@ def review_prompt(segment: dict[str, Any], found: list[dict[str, Any]]) -> str |
     return f"SECTION: {segment['title']}\n\nFACTS TO REVIEW:\n{json.dumps(listing, ensure_ascii=False, indent=1)}" if listing else None
 
 
-def review(agent: Agent[Any, Reviews], segment: dict[str, Any], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Ask the reviewer about the facts and apply its verdicts (apply_reviews)."""
+def review(agent: Agent[Any, Reviews], segment: dict[str, Any], found: list[dict[str, Any]],
+           failed: list[str] | None = None) -> list[dict[str, Any]]:
+    """Ask the reviewer about the facts and apply its verdicts (apply_reviews). With `failed`, an answer that stays
+    unreadable leaves the facts unreviewed and its label is added there."""
     prompt = review_prompt(segment, found)
-    return apply_reviews(found, llm.call("reviewer", agent, prompt, segment["segment_id"]).reviews if prompt else [])
+    answer = llm.call("reviewer", agent, prompt, segment["segment_id"], tolerate=failed) if prompt else None
+    return apply_reviews(found, answer.reviews if answer else [])
 
 
 def apply_reviews(found: list[dict[str, Any]], reviews: list[Review]) -> list[dict[str, Any]]:
@@ -283,7 +297,8 @@ def still_valid(row: dict[str, Any], segment: dict[str, Any]) -> bool:
 def run_facts(doc: str | None = None, max_facts: int | None = None, force: bool = False) -> None:
     """Facts for each segment, read in parts that remember the facts found so far. A segment's fact budget
     grows with its length (fact_budget). Given a whole chapter the model only takes facts from its first pages,
-    so each part gets an even share of the budget (plus any shortfall of the parts before it)."""
+    so each part gets an even share of the budget (plus any shortfall of the parts before it). A call whose answer
+    stays unreadable is skipped and recorded in the row's failed_calls, so the next run redoes that segment."""
     if max_facts is not None and max_facts < 1:
         raise BenchError("--max-facts must be at least 1")
     done = load_rows(FACTS)
@@ -297,6 +312,7 @@ def run_facts(doc: str | None = None, max_facts: int | None = None, force: bool 
     def work(segment: dict[str, Any]) -> None:
         sid, text, units = segment["segment_id"], segment["text"], sentences(segment["text"])
         found: list[dict[str, Any]] = []
+        failed: list[str] = []
         cut, n_facts = parts(segment, PART_CHARS), limit(segment)
         for i, part in enumerate(cut):
             wanted = (i + 1) * n_facts // len(cut) - len(found)
@@ -304,20 +320,20 @@ def run_facts(doc: str | None = None, max_facts: int | None = None, force: bool 
             if wanted <= 0 or not inside:
                 continue
             label = f"{sid} part {i + 1}/{len(cut)}"
-            plan = llm.call("planner", planner, planner_prompt(part, inside, text, found, wanted), label)
-            for topic in plan.topics[:wanted]:
+            plan = llm.call("planner", planner, planner_prompt(part, inside, text, found, wanted), label, tolerate=failed)
+            for topic in plan.topics[:wanted] if plan else []:
                 chosen = [u for u in inside if u["id"].split(".")[0] in paragraph_ids(topic.paragraphs)]
                 if not chosen:
                     continue  # the planner named paragraphs that aren't in this part
                 heading = heading_path(segment, page_at(segment, chosen[0]["start"]))  # where the topic is, not where the part starts
                 out = llm.call("extractor", extractor, extractor_prompt(heading, topic, chosen, text, found),
-                               f"{label} ▸ {topic.kind} ▸ {topic.topic[:50]}")
-                found += [{**f.model_dump(), "topic": topic.topic, "kind": topic.kind} for f in out.facts[:1]]
-        kept, rejected = verify_facts(segment, review(reviewer, segment, found))
+                               f"{label} ▸ {topic.kind} ▸ {topic.topic[:50]}", tolerate=failed)
+                found += [{**f.model_dump(), "topic": topic.topic, "kind": topic.kind} for f in out.facts[:1]] if out else []
+        kept, rejected = verify_facts(segment, review(reviewer, segment, found, failed))
         done[sid] = {"segment_id": sid, "model": llm.settings().llm_model, "version": FACTS_VERSION,
                      "fingerprint": fingerprint(segment, n_facts), "max_facts": n_facts,
                      "max_facts_from": "option" if max_facts else done.get(sid, {}).get("max_facts_from", "length"),
-                     "facts": kept, "rejected": rejected}
+                     "failed_calls": failed, "facts": kept, "rejected": rejected}
         write_jsonl(FACTS, list(done.values()))  # saved after every segment, so a stop loses little
         audit_line(sid, "facts", kept, rejected)
 
@@ -326,3 +342,5 @@ def run_facts(doc: str | None = None, max_facts: int | None = None, force: bool 
     if set(done) != rows_before:  # rows of sections that are gone: save that even if nothing else is redone
         write_jsonl(FACTS, list(done.values()))
     run_each(stale, work, "facts")
+    if failed := sum(len(r.get("failed_calls", [])) for r in done.values()):
+        llm.console.print(f"  [yellow]facts ▸ {failed} calls gave no readable answer and are retried on the next run[/]")

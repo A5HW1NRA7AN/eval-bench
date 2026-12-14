@@ -94,7 +94,7 @@ uv run bench run --track general     # segment → facts → questions
 uv run bench run --track templates   # segment → templates run
 ```
 
-Each stage's output is checked before the next one starts. A run ends by writing the workbook and one golden set per track it ran (see [§6](#6-check-review-and-export-golden-sets)).
+Each stage's output is checked before the next one starts. A run ends by writing one golden set per track it ran (see [§6](#6-check-review-and-export-golden-sets)), then the workbook.
 
 Or run one stage at a time:
 
@@ -116,9 +116,21 @@ Useful options:
 | `bench -v <command>` | any | also print each agent's prompt and answer |
 | `bench --no-cache <command>` | any | ask the model again instead of using cached answers |
 
-**Stopping and resuming.** `segment` saves after extracting each PDF, `facts` after every section, `questions` after every group of PDFs, and `templates run` after every PDF, so Ctrl-C never loses finished work or corrupts a file. A section that fails (say, the endpoint is down) is left for later; after 3 failures in a row the stage stops. Run the same command again to resume.
+**Stopping and resuming.** `segment` saves after extracting each PDF, `facts` after every section, `questions` after every group of PDFs, and `templates run` after every PDF, so Ctrl-C never loses finished work or corrupts a file. Each one starts with a line such as `[12/296] <section> · 10m 05s · ETA 4h 21m`: the time so far, and the time left at the average pace so far. A section that fails (say, the endpoint is down) is left for later; after 3 failures in a row the stage stops. Run the same command again to resume.
+
+An answer the model gives that can't be read, even when asked again as plain text, doesn't stop a stage: the section, group or PDF keeps what the other calls gave, the call is recorded on its row (`failed_calls`), and the next run redoes that row. The calls before it come from the cache; once it answers, the calls that build on it are asked again. `bench check` counts such calls per section, group or PDF.
 
 Only one writing command runs at a time per data folder.
+
+### Running a large library
+
+A library of dozens of PDFs takes hours of model time. To get through it in one go:
+
+1. **Give it a workspace** ([§8](#8-workspaces)): copy the PDFs flat into `workspaces/<name>/pdfs/`, and copy `data/cache/` into `workspaces/<name>/data/`, so answers already paid for are reused wherever the prompts are the same.
+2. **Segment first**: `BENCH_WORKSPACE=<name> uv run bench segment`, then read `BENCH_WORKSPACE=<name> uv run bench check segment` and the UI's PDFs tab to see what was read, how each PDF was cut, and what was used and left out.
+3. **Keep the machine awake**: on macOS, run under `caffeinate -i`, for example `BENCH_WORKSPACE=<name> caffeinate -i uv run bench run --track general`. To run from the UI, start the UI that way: `caffeinate -i uv run --extra ui bench ui`. Keep a laptop's lid open: `caffeinate` doesn't stop a closed lid from sleeping the Mac.
+4. **Use the 31B only** (`LLM_PROVIDER=gemma`). When its endpoint goes down in the evening, the stage stops after 3 failures in a row; run the same command the next morning and it carries on. Don't switch to the 12B halfway: the golden set would mix models.
+5. **Leave the code alone until it ends**: no edits to `bench/`, `question_types.toml`, `vocab.toml` or `templates/`, and no branch switches. Fingerprints don't reliably catch a change made mid-run: facts rows cover only the prompt texts, and question and template rows read their builders' code from disk as each row is saved, so a run could mix rows made by old and new code.
 
 ## 6. Check, review and export golden sets
 
@@ -134,7 +146,7 @@ uv run bench golden --track general --approved-only         # only the facts and
 
 **A golden set** is what you hand over: one track's facts and questions, never both tracks in one file. It is written to `data/golden/` as JSON and CSV, named after what it holds, for example `golden-qa_templates-animal_care_4pdfs_2026-12-07_56d517a0d433.json`:
 - **Name:** the track (and its templates), how many PDFs, the date, and an id computed from the content and the verdicts.
-- **JSON:** a `golden` header (track, templates, PDFs, models, code version, counts by type, intent, split and verdict, and the generation numbers), then `facts` (claim, verbatim quote, PDF, pages, position) and `questions` (answer, evidence, the facts they come from, split, verdict).
+- **JSON:** a `golden` header (track, templates, PDFs, models, code version, counts by type, intent, split and verdict, and the generation numbers; `corpus`, every PDF read with its doc_id and its pages by status; `config`, a hash of `question_types.toml`, `vocab.toml`, `topics.json` and, for the templates track, every final template), then `facts` (claim, verbatim quote, PDF, pages, position) and `questions` (answer, evidence, the facts they come from, split, verdict).
 - **CSV:** the same facts and questions in one sheet, with a `kind` column; cells can't run as formulas.
 - **Never overwritten.** Exporting an unchanged set reuses its files; any change (a new question, a verdict) makes new files.
 - **Refused** while the track fails a check.
@@ -149,7 +161,7 @@ Every agent call is shown live in the terminal: what it worked on, what it retur
 |---|---|
 | `golden/` | every golden set written, as JSON and CSV (see above) |
 | `reviews.json` | your verdicts on facts and questions, by uid |
-| `bench.xlsx` | every stage's output, the scores and the agent calls, as readable sheets |
+| `bench.xlsx` | every stage's output and checks as readable sheets, and the agent calls summed per run and role |
 | `pages.jsonl`, `ingest.jsonl` | each page's clean text, status and marked headings; per PDF, its page statuses, how it was cut, and how many sections were used and left out |
 | `tocs.jsonl` | each printed table of contents that cut its PDF, as the model parsed it, so a re-run on any model cuts the PDF the same way (delete the file to parse them again) |
 | `segments.jsonl` | the sections, with their text, page map and headings |
@@ -333,7 +345,8 @@ Every change keeps the project's rules:
 | Message or symptom | What to do |
 |---|---|
 | `another bench command is writing data/` | Another run (from the terminal or the UI) holds the lock. Wait for it, or stop it. |
-| `N sections failed in a row (is the LLM endpoint up?)` | The LLM endpoint is probably down; the remote 31B is off after about 9 pm IST. Re-run later and it resumes, or switch to `LLM_PROVIDER=ollama`. |
+| `N sections failed in a row (is the LLM endpoint up?)` | The LLM endpoint is probably down; the remote 31B is off after about 9 pm IST. Re-run later and it resumes, or switch to `LLM_PROVIDER=ollama` (not halfway through a large library: see [§5](#running-a-large-library)). |
+| `N calls gave no readable answer and are retried on the next run` | The model's answer couldn't be read, even asked again as plain text. Each such row keeps what its other calls gave and is redone on the next run. If the same call keeps failing, the UI's Agent calls tab (or `data/trace.jsonl`) shows its prompt and error. |
 | On Ollama, agents ignore part of a long prompt | Ollama cuts prompts longer than its context length. Raise it to at least 32K (see [§2](#2-install)). |
 | `the UI needs Streamlit` | Start the UI with the extra: `uv run --extra ui bench ui`. |
 | A change to a prompt or type seems to redo too much | That's the fingerprint: everything that depends on the change is redone. Use `--doc` to limit a run to some PDFs. |

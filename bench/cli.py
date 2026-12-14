@@ -104,8 +104,8 @@ def questions(doc: str = DOC, force: bool = FORCE) -> None:
 @_command(writes=True)
 def run(track: str = typer.Option("both", help="general (facts and general questions), templates (template facts and "
                                                   "questions) or both; each track's golden set is written apart")) -> None:
-    """Run a track's stages in order, checking each stage's output before the next one starts, then write the workbook
-    and each track's golden set (data/golden/)."""
+    """Run a track's stages in order, checking each stage's output before the next one starts, then write each track's
+    golden set (data/golden/) and the workbook."""
     from bench.checks import print_checks
     from bench.export import TRACKS, golden, run_export
     from bench.facts import run_facts
@@ -122,15 +122,17 @@ def run(track: str = typer.Option("both", help="general (facts and general quest
         stage()
         if not print_checks([name]):
             raise BenchError(f"stopped: the {name} output failed a check")
-    run_export()
-    for t in tracks:
-        golden(t)
+    try:  # the golden sets first, so a failing workbook can't cost them
+        for t in tracks:
+            golden(t)
+    finally:
+        run_export()
 
 
 @app.command()
 @_command(writes=True)
 def export() -> None:
-    """Write every stage's output, the scores and the agent calls to one workbook -> data/bench.xlsx."""
+    """Write every stage's output and checks, and the agent calls summed per run and role, to one workbook -> data/bench.xlsx."""
     from bench.export import run_export
 
     run_export()
