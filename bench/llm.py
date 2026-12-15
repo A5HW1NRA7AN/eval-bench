@@ -184,8 +184,9 @@ def _run(coro: Any) -> Any:
 def call_all(jobs: list[Job], tolerate: list[str] | None = None, **kwargs: Any) -> list[Any]:
     """Run agent calls, up to LLM_CONCURRENCY at once: cached answers first, the rest from the model (identical
     calls are asked once and share the answer). Answers come back in job order. After a failed call (e.g. the
-    endpoint is down) no new call starts, and once the running ones finish (and are cached) the first error is
-    re-raised; with `tolerate`, an answer that stays unparseable is None instead, and its label is added to that list."""
+    endpoint is down, or sends a web page instead of a chat completion) no new call starts, and once the running ones
+    finish (and are cached) the first error is re-raised; with `tolerate`, an answer that stays unparseable is None
+    instead, and its label is added to that list."""
     answers: list[Any] = [None] * len(jobs)
     live: list[tuple[int, dict[str, Any], Path]] = []
     asked: dict[Path, int] = {}  # cache file -> the job that asks for it
@@ -215,7 +216,9 @@ def call_all(jobs: list[Job], tolerate: list[str] | None = None, **kwargs: Any) 
                 raise outage[0]
             try:
                 return await _live(jobs[n], base, path, kwargs)
-            except UnexpectedModelBehavior:
+            except UnexpectedModelBehavior as exc:
+                if str(exc).startswith("Invalid response from"):  # pydantic-ai: the reply isn't a chat completion at all
+                    outage.append(exc)
                 raise
             except Exception as exc:
                 outage.append(exc)
@@ -234,7 +237,7 @@ def call_all(jobs: list[Job], tolerate: list[str] | None = None, **kwargs: Any) 
             _trace({**base, "cached": path.stem, "seconds": 0, "prompt": jobs[n][2], "output": outcomes[n].model_dump()})
     errors = []
     for n, out in sorted(outcomes.items()):
-        if isinstance(out, UnexpectedModelBehavior) and tolerate is not None:
+        if isinstance(out, UnexpectedModelBehavior) and tolerate is not None and out not in outage:
             tolerate.append(jobs[n][3])
             console.print(f"  [yellow]! {escape(jobs[n][0])} ▸ {escape(jobs[n][3])}: no readable answer; left empty, "
                           f"and retried on the next run[/]")

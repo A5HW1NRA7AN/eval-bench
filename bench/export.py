@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import fcntl
+import hashlib
 import io
 import json
 from collections import Counter
@@ -30,9 +31,9 @@ from bench.facts import FACTS
 from bench.llm import TRACE
 from bench.orchestrator import generation_stats, question_stats
 from bench.pdf import PAGES, read_jsonl, write_text
-from bench.questions import question_rows
-from bench.segments import SEGMENTS
-from bench.templates import current_questions, pdf_rows, templates
+from bench.questions import VOCAB, question_rows
+from bench.segments import INGEST, SEGMENTS
+from bench.templates import TEMPLATES_DIR, TOPICS, current_questions, pdf_rows, templates
 from bench.verify import reason_group, uid
 
 WORKBOOK = DATA_DIR / "bench.xlsx"
@@ -83,9 +84,34 @@ def home(q: dict[str, Any]) -> str | None:
     return q.get("segment_id") or (q["fact_ids"][0].rsplit(":", 1)[0] if q["fact_ids"] else None)
 
 
+def agent_calls() -> list[dict[str, Any]]:
+    """data/trace.jsonl summed per run, role and model. Read a line at a time: it keeps every prompt and answer, so a long
+    run's trace is too big to load whole. A line cut short when a run was killed is skipped."""
+    if not TRACE.exists():
+        return []
+    rows: dict[tuple[Any, str, str], dict[str, Any]] = {}
+    with TRACE.open("rb") as f:
+        for line in f:
+            try:
+                t = json.loads(line)
+            except ValueError:  # UnicodeDecodeError too: the cut can fall inside a character
+                continue
+            r = rows.setdefault((t.get("run"), t["role"], t["model"]), {
+                "run": t.get("run"), "role": t["role"], "model": t["model"], "calls": 0, "cached": 0, "failed": 0, "minutes": 0.0,
+                "input_tokens": 0, "output_tokens": 0, "first": t["time"], "last": t["time"]})
+            r["calls"] += 1
+            r["cached"] += "cached" in t
+            r["failed"] += "error" in t
+            r["minutes"] += t["seconds"] / 60
+            r["input_tokens"] += t.get("input_tokens") or 0
+            r["output_tokens"] += t.get("output_tokens") or 0
+            r["last"] = t["time"]
+    return [{**r, "minutes": round(r["minutes"], 2)} for r in rows.values()]
+
+
 def run_export() -> Path:
     segments, facts, questions, topical = read_jsonl(SEGMENTS, missing_ok=True), read_jsonl(FACTS, missing_ok=True), question_rows(), pdf_rows()
-    trace = read_jsonl(TRACE, missing_ok=True)
+    calls = agent_calls()
     facts_by = {r["segment_id"]: r for r in facts}
     kept_in, rejected_in = (Counter(home(q) for r in questions for q in r[field]) for field in ("questions", "rejected"))
     reviews = load_reviews()
@@ -103,7 +129,8 @@ def run_export() -> Path:
          "detail": f"{sum(len(r['rejected']) for r in questions)} rejected by the regex audit; "
                    f"{flags(q for r in questions for q in r['questions'])} kept with an AI reviewer flag; "
                    f"test set {test_set_id([q for r in questions for q in r['questions']])}"},
-        {"stage": "agent calls", "rows": len(trace), "detail": f"{sum(t['seconds'] for t in trace) / 60:.1f} min in data/trace.jsonl"},
+        {"stage": "agent calls", "rows": sum(r["calls"] for r in calls),
+         "detail": f"{sum(r['minutes'] for r in calls):.1f} min; each call with its prompt and answer is in data/trace.jsonl"},
     ])
     _sheet(book, "Segments", [
         {"segment_id": s["segment_id"], "title": s["title"], "pdf": s["file_name"], "pages": f"{s['pages'][0]}-{s['pages'][-1]}" if s["pages"] else "",
@@ -181,10 +208,7 @@ def run_export() -> Path:
          "repairs_passed": repairs[(s, reason, True)] if "questions" in s else None} for s, reason in keys])
     _sheet(book, "Checks", [{"stage": stage, "check": name, "ok": ok, "detail": detail}
                             for stage, checks in all_checks().items() for name, ok, detail in checks], bad=lambda row: not row["ok"])
-    _sheet(book, "Agent calls", [{"time": t["time"], "run": t.get("run"), "role": t["role"], "label": t["label"],
-                                  "model": t["model"], "seconds": t["seconds"], "input_tokens": t.get("input_tokens"),
-                                  "output_tokens": t.get("output_tokens"), "error": t.get("error"), "output": t.get("output"),
-                                  "prompt": t["prompt"]} for t in trace], bad=lambda row: bool(row["error"]))
+    _sheet(book, "Agent calls", calls, bad=lambda row: bool(row["failed"]))
     book.save(WORKBOOK)
     print(f"wrote {WORKBOOK}: {', '.join(book.sheetnames)}")
     return WORKBOOK
@@ -259,7 +283,8 @@ def _track(track: str, names: list[str]) -> tuple[list[dict], list[dict], list[s
         fact_rows, rows = read_jsonl(FACTS, missing_ok=True), question_rows()
         facts = [{**f, "segment_id": r["segment_id"]} for r in fact_rows for f in r["facts"]]
         generation = {"facts": {"kept": len(facts), "rejected": dict(Counter(reason_group(x["reason"]) for r in fact_rows for x in r["rejected"])),
-                                "ai_flags": flags(facts)}, **question_stats(rows)}
+                                "ai_flags": flags(facts), "failed_calls": sum(len(r.get("failed_calls", [])) for r in fact_rows)},
+                      **question_stats(rows)}
         return facts, [q for r in rows for q in r["questions"]], [], generation, sorted({r["model"] for r in fact_rows + rows})
     known = templates()
     if unknown := sorted(set(names) - set(known)):
@@ -269,6 +294,14 @@ def _track(track: str, names: list[str]) -> tuple[list[dict], list[dict], list[s
     questions = [q for q in current_questions() if q["template"] in chosen]
     rows = pdf_rows()
     return facts, questions, chosen, {"scope": "the whole template stage, every template", **generation_stats(rows)}, sorted({r["model"] for r in rows})
+
+
+def steering(names: list[str]) -> dict[str, str | None]:
+    """A hash (the first 12 hex digits of its sha256) of each file that steers the agents besides the code: the question
+    types, the word lists, topics.json (groups, switches and overrides) and the named templates."""
+    files = {"question_types.toml": config.QUESTION_TYPES, "vocab.toml": VOCAB, "topics.json": TOPICS,
+             **{f"templates/final/{n}.toml": TEMPLATES_DIR / f"{n}.toml" for n in names}}
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest()[:12] if path.exists() else None for name, path in files.items()}
 
 
 def golden(track: str, names: list[str] | None = None, approved_only: bool = False) -> tuple[Path, Path]:
@@ -286,7 +319,8 @@ def golden(track: str, names: list[str] | None = None, approved_only: bool = Fal
         raise BenchError(f"the {track} track has no verified questions yet")
     verdicts = load_reviews()
     segments = {s["segment_id"]: s for s in read_jsonl(SEGMENTS, missing_ok=True)}
-    doc_ids = {p["file_name"]: p["doc_id"] for p in read_jsonl(PAGES, missing_ok=True)}
+    corpus = [{k: r[k] for k in ("file_name", "doc_id", "pages", "status")} for r in read_jsonl(INGEST, missing_ok=True)]  # every PDF read
+    doc_ids = {r["file_name"]: r["doc_id"] for r in corpus}
     uid_of = {f["fact_id"]: f["uid"] for f in facts}
 
     def judged(item: dict[str, Any]) -> dict[str, Any]:
@@ -320,15 +354,16 @@ def golden(track: str, names: list[str] | None = None, approved_only: bool = Fal
     name = f"golden-qa_{'general' if track == 'general' else 'templates-' + '+'.join(chosen)}_{len(pdfs)}pdfs_{date.today().isoformat()}_{gid}"
     header = {
         "id": gid, "name": name, "track": track, "templates": chosen or None, "approved_only": approved_only,
-        "created": datetime.now().isoformat(timespec="seconds"), "workspace": config.WORKSPACE or "main", "code": _git(), "models": models,
-        "pdfs": [{"file_name": n, "doc_id": doc_ids.get(n)} for n in pdfs], "question_set": test_set_id(question_items),
+        "created": datetime.now().isoformat(timespec="seconds"), "workspace": config.WORKSPACE or "main", "code": _git(),
+        "config": steering(sorted(templates()) if track == "templates" else []),  # categorising reads every final template
+        "models": models, "pdfs": [{"file_name": n, "doc_id": doc_ids.get(n)} for n in pdfs],
+        "corpus": corpus, "question_set": test_set_id(question_items),
         "counts": {"facts": len(fact_items), "questions": len(question_items), "answerable": sum(q["answerable"] for q in question_items),
                    "by_type": dict(Counter(q["type"] for q in question_items)), "by_split": dict(Counter(q["split"] for q in question_items)),
                    **({"by_intent": dict(Counter(f"{q['template']}.{q['intent']}" for q in question_items))} if track == "templates" else {}),
                    "verdicts": dict(Counter(x["verdict"] for x in fact_items + question_items))},
         "generation": generation, "note": NOTE}
     json_path, csv_path = GOLDEN / f"{name}.json", GOLDEN / f"{name}.csv"
-    write_text(json_path, json.dumps({"golden": header, "facts": fact_items, "questions": question_items}, indent=1, ensure_ascii=False))
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(COLUMNS)
@@ -341,6 +376,8 @@ def golden(track: str, names: list[str] | None = None, approved_only: bool = Fal
                 "fact_uids": ", ".join(q["fact_uids"])}
         writer.writerow([_safe(flat.get(c)) for c in COLUMNS])
     write_text(csv_path, buffer.getvalue())
+    write_text(json_path, json.dumps({"golden": header, "facts": fact_items, "questions": question_items}, indent=1,
+                                     ensure_ascii=False))  # last: a set is found by its JSON, so its CSV is there too
     print(f"wrote {json_path.name} and .csv: {len(fact_items)} facts, {len(question_items)} questions"
           + (f" (templates {', '.join(chosen)})" if chosen else ""))
     return json_path, csv_path

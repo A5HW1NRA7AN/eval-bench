@@ -6,10 +6,15 @@ import json
 import threading
 import time
 
+import httpx2
+import pydantic_ai.models
 import pytest
 from pydantic import BaseModel
 from pydantic_ai import ModelResponse, TextPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
 
 from bench import llm
 
@@ -59,6 +64,22 @@ def test_an_outage_stops_new_calls_and_identical_calls_are_asked_once(monkeypatc
     answers = llm.call_all([("echo", agent, "7", "job a"), ("echo", agent, "7", "job b")])
     assert [a.n for a in answers] == [7, 7] and asked == [7]  # one call for both
     assert [("cached" in json.loads(line)) for line in llm.TRACE.read_text().splitlines()[-2:]] == [False, True]
+
+
+def test_a_web_page_instead_of_an_answer_is_an_outage_not_an_unreadable_answer(monkeypatch):
+    class Out(BaseModel):
+        n: int
+
+    def page(request):  # the endpoint down behind a proxy: HTTP 200, but no chat completion
+        return httpx2.Response(200, text="<html>Down for maintenance</html>", headers={"content-type": "text/html"})
+
+    provider = OpenAIProvider(base_url="http://llm.invalid/v1", api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(page)))
+    monkeypatch.setattr(pydantic_ai.models, "ALLOW_MODEL_REQUESTS", True)  # the transport answers: nothing leaves the machine
+    monkeypatch.setattr(llm, "model", lambda: OpenAIChatModel("test-model", provider=provider, profile=llm.PROFILE))
+    failed = []
+    with pytest.raises(UnexpectedModelBehavior, match="^Invalid response from"):  # pins pydantic-ai's wording
+        llm.call("echo", llm.agent(Out, "Echo the number."), "1", "job 1", tolerate=failed)
+    assert failed == []  # so a stage stops after 3 such sections in a row, as for a 502
 
 
 def test_answers_come_back_in_job_order_at_any_concurrency(monkeypatch):

@@ -81,6 +81,7 @@ def check_facts() -> list[Check]:
     stale = [sid for sid in used if sid not in rows
              or rows[sid].get("fingerprint") != facts_fingerprint(segments[sid], fact_budget(segments[sid], rows[sid]))]
     stale += [sid for sid in rows if sid not in used]  # rows of sections that are gone or no longer used
+    failed = {sid: len(r["failed_calls"]) for sid, r in rows.items() if r.get("failed_calls")}
     broken = [f"{f['fact_id']} ({problem})" for sid, r in rows.items() if sid in segments for f in r["facts"]
               if (problem := kept_fact_problem(f, segments[sid]))]
     kept = sum(len(r["facts"]) for r in rows.values())
@@ -90,7 +91,8 @@ def check_facts() -> list[Check]:
     return [
         ("every question segment has facts made from today's inputs", not stale,
          f"{len(used) - len([s for s in stale if s in used])} of {len(used)} segments current"
-         + (f"; stale or missing: {stale[:3]} (run `bench facts`)" if stale else "")),
+         + (f"; stale or missing: {stale[:3]} (run `bench facts`)" if stale else "")
+         + (f"; calls that failed (retried on the next run): {failed}" if failed else "")),
         ("every kept fact still passes the fact rules", not broken,
          f"{kept} facts ({flagged} flagged by the AI reviewer; models {models}); the audit rejected "
          f"{sum(rejected.values())}: {dict(rejected)}" + (f"; failing: {broken[:3]}" if broken else "")),

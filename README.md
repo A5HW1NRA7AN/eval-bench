@@ -62,7 +62,7 @@ PDFs ──► segment ──┬──► facts ──► questions ──► go
 | 4 | `golden` | Writes one track's facts and questions, with their evidence and your verdicts, as a golden set | none | `golden/*.json`, `.csv` |
 | 5 | `score` | Scores a system's results file against a golden set: did a returned passage hold the answer, and at what rank; was its answer right | none | `runs/<run>/` |
 
-**Two tracks, never mixed.** The *general* track (facts, then questions) covers every section evenly; the *templates* track (templates run) asks what people ask about a kind of document. `bench run --track general`, `--track templates` or `both` (the default) runs a track's stages in order, checking each stage's output before the next one starts, then writes the workbook and one golden set per track. `bench golden` writes a golden set on its own, for the general track or for the templates you pick. Every agent call is shown live, saved to `data/trace.jsonl` and cached, so a re-run only asks the model what it hasn't asked before.
+**Two tracks, never mixed.** The *general* track (facts, then questions) covers every section evenly; the *templates* track (templates run) asks what people ask about a kind of document. `bench run --track general`, `--track templates` or `both` (the default) runs a track's stages in order, checking each stage's output before the next one starts, then writes one golden set per track and the workbook. `bench golden` writes a golden set on its own, for the general track or for the templates you pick. Every agent call is shown live, saved to `data/trace.jsonl` and cached, so a re-run only asks the model what it hasn't asked before.
 
 <details>
 <summary><b>More on each stage</b></summary>

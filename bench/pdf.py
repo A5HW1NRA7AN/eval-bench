@@ -37,19 +37,15 @@ PAGES = DATA_DIR / "pages.jsonl"
 
 
 def read_jsonl(path: Path, missing_ok: bool = False) -> list[dict[str, Any]]:
-    """The rows of a JSONL file; with missing_ok, [] for a file no stage has written yet. A bad line is an error,
-    except a torn last line of the agent trace, which is appended to rather than rewritten."""
+    """The rows of a JSONL file; with missing_ok, [] for a file no stage has written yet. A bad line is an error."""
     if missing_ok and not path.exists():
         return []
     rows = []
-    lines = path.read_text().split("\n")  # not splitlines(): JSON keeps U+0085 and U+2028 raw inside strings
-    for n, line in enumerate(lines, start=1):
+    for n, line in enumerate(path.read_text().split("\n"), start=1):  # not splitlines(): JSON keeps U+0085 and U+2028 raw
         if line.strip():
             try:
                 rows.append(json.loads(line))
             except json.JSONDecodeError as exc:
-                if n == len(lines) and path.name == "trace.jsonl":
-                    break
                 raise BenchError(f"{path.name} line {n} isn't valid JSON ({exc.msg}); re-run the stage that writes it") from exc
     return rows
 
@@ -265,12 +261,12 @@ def load_pages(refresh: bool = False) -> list[dict[str, Any]]:
         by_pdf.setdefault(p["file_name"], []).append(p)
     names = [path.name for path in pdfs]
     changed = set(by_pdf) != set(names)
-    for path in pdfs:
+    for k, path in enumerate(pdfs, start=1):
         saved = by_pdf.get(path.name)
         try:  # an empty, truncated, password-protected or unreadable file stops the stage with its name
             if saved and saved[0].get("extraction") == EXTRACTION and saved[0]["doc_id"] == hashlib.sha256(path.read_bytes()).hexdigest():
                 continue
-            print(f"  extracting {path.name}")
+            print(f"  [{k}/{len(pdfs)}] extracting {path.name}")
             by_pdf[path.name], changed = extract(path), True
         except Exception as exc:
             raise BenchError(f"{path.name} can't be read ({type(exc).__name__}: {exc}): repair or remove it") from exc

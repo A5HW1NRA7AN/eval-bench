@@ -1,6 +1,7 @@
 """End to end: `bench run` on a small generated PDF, with fake agents, an in-memory Qdrant and fake embeddings
 (see conftest.py), plus the safety net around it: the run lock, failing sections, outages and atomic writes."""
 
+import hashlib
 import json
 import re
 
@@ -12,7 +13,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models.function import FunctionModel
 from typer.testing import CliRunner
 
-from bench import cli, config, facts, llm, pdf, segments
+from bench import cli, config, export, facts, llm, pdf, questions, segments, templates
 from bench.checks import all_checks
 from bench.config import BenchError
 
@@ -88,12 +89,25 @@ def test_bench_run_end_to_end(book):
     assert [(f["fact_id"], f["intent"], f["subject"], f["entry"]) for f in row["facts"]] == [("book-01:tf01", "prevention", "mastitis", "e1")]
     assert [(q["question_id"], q["intent"]) for q in row["questions"]] == [("book-01:t01", "prevention")]
     assert row["failed_calls"] == [] and row["calls"]["orchestrator plan"] == 1
-    assert {"Plan", "Question plan"} <= set(load_workbook(config.DATA_DIR / "bench.xlsx").sheetnames)
+    book = load_workbook(config.DATA_DIR / "bench.xlsx")
+    assert {"Plan", "Question plan"} <= set(book.sheetnames)
+    calls = [dict(zip([c.value for c in book["Agent calls"][1]], [c.value for c in r])) for r in book["Agent calls"].iter_rows(min_row=2)]
+    assert sum(r["calls"] for r in calls) == len(llm.TRACE.read_text().splitlines())  # one row per run and role
+    assert len(calls) == len({r["role"] for r in calls}) and not any(r["failed"] for r in calls)
 
     # bench run wrote one golden set per track, never mixed
     general_set, template_set = (json.loads(next((config.DATA_DIR / "golden").glob(f"golden-qa_{label}_1pdfs_*.json")).read_text())
                                  for label in ("general", "templates-animal_care"))
     assert general_set["golden"]["track"] == "general" and general_set["golden"]["generation"]["items_by"] == {"orchestrator": 1}
+    doc_id = hashlib.sha256((pdf.PDF_DIR / "book.pdf").read_bytes()).hexdigest()
+    assert general_set["golden"]["corpus"] == [{"file_name": "book.pdf", "doc_id": doc_id, "pages": 3, "status": {"text": 3}}]
+    files = [("question_types.toml", config.QUESTION_TYPES), ("vocab.toml", questions.VOCAB),
+             *((f"templates/final/{p.name}", p) for p in sorted(templates.TEMPLATES_DIR.glob("*.toml")))]
+    sha = {name: hashlib.sha256(path.read_bytes()).hexdigest()[:12] for name, path in files}
+    assert general_set["golden"]["config"] == {"question_types.toml": sha["question_types.toml"], "vocab.toml": sha["vocab.toml"],
+                                               "topics.json": None}  # no groups or switches set
+    assert template_set["golden"]["config"] == {**sha, "topics.json": None}  # every final template: categorising reads them all
+    assert general_set["golden"]["generation"]["facts"]["failed_calls"] == 0
     assert [q["question_id"] for q in general_set["questions"]] == ["book-01:q01"] and "template" not in general_set["questions"][0]
     assert general_set["questions"][0]["evidence"][0]["pdf"] == "book.pdf" and general_set["questions"][0]["verdict"] == "unreviewed"
     assert general_set["questions"][0]["fact_uids"] == [general_set["facts"][0]["uid"]] and general_set["golden"]["generation"]["facts"]["kept"] == 1
@@ -160,7 +174,7 @@ def test_errors_are_one_line_and_the_lock_stops_a_second_writer(book):
     assert result.exit_code == 1 and "another bench command is writing data/" in result.output
 
 
-def test_a_failing_section_is_left_to_do_and_the_rest_is_saved(book, monkeypatch):
+def test_a_failing_section_is_left_to_do_and_the_rest_is_saved(book, monkeypatch, capsys):
     seen = []
 
     def work(segment):
@@ -171,9 +185,45 @@ def test_a_failing_section_is_left_to_do_and_the_rest_is_saved(book, monkeypatch
     with pytest.raises(BenchError, match="1 section"):
         facts.run_each([{"segment_id": s} for s in "abc"], work, "facts")
     assert seen == ["a", "b", "c"]
+    out = capsys.readouterr().out
+    assert "[1/3] a · 0s\n" in out and re.search(r"\[3/3\] c · 0s · ETA 0s\n", out)  # each announced, with the time so far and to go
     with pytest.raises(BenchError, match="in a row"):  # stops instead of trying every section of a long outage
         facts.run_each([{"segment_id": s} for s in "bbbbb"], work, "facts")
     assert seen.count("b") == 1 + config.MAX_FAILURES
+    assert [facts.clock(s) for s in (0.4, 45, 725, 11_220)] == ["0s", "45s", "12m 05s", "3h 07m"]
+
+
+def test_an_answer_that_stays_unreadable_is_recorded_and_retried_on_the_next_run(book, monkeypatch):
+    def unreadable_extractor(messages, info):
+        if "You write one fact" in (messages[-1].instructions or ""):
+            return ModelResponse(parts=[TextPart("no JSON here")])
+        return _agents(messages, info)
+
+    monkeypatch.setattr(llm, "model", lambda: FunctionModel(unreadable_extractor))
+    assert CliRunner().invoke(cli.app, ["segment"]).exit_code == 0
+    result = CliRunner().invoke(cli.app, ["facts"])
+    assert result.exit_code == 0, result.output  # the stage carries on: `bench run` isn't blocked
+    (row,) = [json.loads(line) for line in facts.FACTS.read_text().splitlines()]
+    assert row["failed_calls"] == ["book-01 part 1/1 ▸ figure ▸ colostrum timing"] and row["facts"] == []
+    _, ok, detail = all_checks(["facts"])["facts"][0]
+    assert ok and "calls that failed (retried on the next run): {'book-01': 1}" in detail
+
+    monkeypatch.setattr(llm, "model", lambda: FunctionModel(_agents))  # the model answers now
+    assert CliRunner().invoke(cli.app, ["facts"]).exit_code == 0
+    (row,) = [json.loads(line) for line in facts.FACTS.read_text().splitlines()]
+    assert row["failed_calls"] == [] and [f["claim"] for f in row["facts"]] == ["Calves should get colostrum within two hours of birth."]
+    calls = len(llm.TRACE.read_text().splitlines())
+    assert CliRunner().invoke(cli.app, ["facts"]).exit_code == 0 and len(llm.TRACE.read_text().splitlines()) == calls  # current now
+
+
+def test_the_golden_sets_are_written_before_the_workbook(book, monkeypatch):
+    def broken(*args, **kwargs):
+        raise MemoryError("the workbook")
+
+    monkeypatch.setattr(export, "run_export", broken)
+    result = CliRunner().invoke(cli.app, ["run"])
+    assert result.exit_code == 1 and isinstance(result.exception, MemoryError)
+    assert len(list((config.DATA_DIR / "golden").glob("golden-qa_*.json"))) == 2  # both tracks' sets are safe
 
 
 def test_a_toc_outage_saves_nothing_but_an_unreadable_toc_falls_back(book, monkeypatch):
@@ -209,13 +259,18 @@ def test_rows_of_removed_sections_are_saved_away_and_max_facts_sticks(book, monk
     assert len(llm.TRACE.read_text().splitlines()) == calls
 
 
-def test_a_failed_call_in_the_trace_does_not_break_the_export(book, monkeypatch):
+def test_a_failed_call_or_a_torn_line_in_the_trace_does_not_break_the_export(book, monkeypatch):
     assert CliRunner().invoke(cli.app, ["run"]).exit_code == 0
-    with llm.TRACE.open("a") as f:
-        f.write(json.dumps({"time": "t", "run": "r", "role": "planner", "label": "x [/v1] [type=json]", "model": "m",
-                            "seconds": 1.0, "prompt": "p", "error": "ConnectionError: [/]"}) + "\n")
+    failed = {"time": "t", "run": "r", "role": "planner", "label": "x [/v1] [type=json]", "model": "m", "seconds": 90.0, "prompt": "p",
+              "error": "ConnectionError: [/]"}
+    whole = json.dumps({**failed, "label": "book-01 ▸ figure"}, ensure_ascii=False).encode()
+    with llm.TRACE.open("ab") as f:  # runs killed mid-line (one inside '▸'), each followed by a run that appends after it
+        f.write(whole + b"\n" + whole[:30] + whole + b"\n" + whole[: whole.index("▸".encode()) + 1] + whole + b"\n" + whole + b"\n")
     result = CliRunner().invoke(cli.app, ["export"])
     assert result.exit_code == 0, result.output
+    assert [r for r in export.agent_calls() if r["run"] == "r"] == [
+        {"run": "r", "role": "planner", "model": "m", "calls": 2, "cached": 0, "failed": 2, "minutes": 3.0, "input_tokens": 0,
+         "output_tokens": 0, "first": "t", "last": "t"}]
 
 
 def test_writes_are_atomic(tmp_path, monkeypatch):
