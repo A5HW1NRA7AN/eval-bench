@@ -142,14 +142,18 @@ def export() -> None:
 @_command(writes=True)
 def golden_set(track: str = typer.Option(..., help="general or templates: a golden set holds one track, never both"),
                templates: str = typer.Option("", help="Templates, comma-separated (templates track; all switched-on ones if left out)"),
-               approved_only: bool = typer.Option(False, "--approved-only", help="Only facts and questions you approved (bench review)")) -> None:
-    """Write one track's golden set: its facts and questions, with evidence, verdicts and a header ->
-    data/golden/golden-qa_<track>_<n>pdfs_<date>_<id>.json and .csv. An unchanged set reuses its files."""
+               approved_only: bool = typer.Option(False, "--approved-only", help="Only facts and questions you approved (bench review)"),
+               sample: int = typer.Option(0, help="Only this many questions (and their facts), stratified by PDF, type and split; "
+                                                  "a larger sample holds a smaller one"),
+               seed: int = typer.Option(0, help="Another seed draws another sample")) -> None:
+    """Write one track's golden set: its questions and facts, with evidence, verdicts and a header ->
+    data/golden/golden-qa_<track>_<n>pdfs_<date>_<id>.json, and beside it its questions alone, its questions with their
+    sources, its facts (CSV) and its stats (Markdown and JSON). An unchanged set reuses its files."""
     from bench.export import golden
 
     if track == "general" and templates:
         raise BenchError("--templates is for the templates track")
-    golden(track, [t.strip() for t in templates.split(",") if t.strip()], approved_only)
+    golden(track, [t.strip() for t in templates.split(",") if t.strip()], approved_only, sample, seed)
 
 
 @app.command()

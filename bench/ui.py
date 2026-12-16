@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import html
 import importlib
+import io
 import os
 import pkgutil
 import re
@@ -15,6 +16,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import zipfile
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -163,6 +165,15 @@ def tail_rows(path: Path, n: int) -> list[dict[str, Any]]:
     return rows[-n:]
 
 
+def zipped(files: list[Path]) -> bytes:
+    """The files as one zip, made in memory: the UI writes nothing to data/."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in files:
+            z.write(path, path.name)
+    return buffer.getvalue()
+
+
 def endpoint_up() -> bool:
     """Whether the self-hosted 31B (GEMMA_URL in .env) answers now; it is down at night. The key is never shown."""
     from urllib.request import Request, urlopen
@@ -238,7 +249,7 @@ def overview(st: Any, rows: Any, **_: Any) -> None:
     cols[2].metric("Facts", sum(len(r["facts"]) for r in rows(facts.FACTS)))
     cols[3].metric("General questions", sum(len(r["questions"]) for r in questions.question_rows()))
     cols[4].metric("Template questions", sum(len(r["questions"]) for r in templates.pdf_rows()))
-    cols[5].metric("Golden sets", len(list(export.GOLDEN.glob("golden-qa_*.json"))))
+    cols[5].metric("Golden sets", len(export.golden_sets()))
     if st.button("Run all checks"):
         st.dataframe(pd.DataFrame([{"stage": s, "ok": "✓" if ok else "✗", "check": n, "detail": d}
                                    for s, cs in checks.all_checks().items() for n, ok, d in cs]), hide_index=True, width="stretch")
@@ -279,19 +290,24 @@ def pipeline(st: Any, rows: Any, running: str | None, provider: str, **_: Any) -
         tail(config.DATA_DIR / "ui" / log_name)
     st.subheader("Golden sets")
     from bench.templates import templates
-    cols = st.columns([1, 2, 1, 1])
+    cols = st.columns([1, 2, 1, 1, 1])
     track = cols[0].radio("Track", ["general", "templates"], horizontal=True)
     chosen = cols[1].multiselect("Templates", sorted(templates()), placeholder="all switched on", disabled=track != "templates", key="golden-templates")
     approved = cols[2].checkbox("Approved only")
-    if cols[3].button("Write", disabled=bool(running), width="stretch"):
+    sample = cols[3].number_input("Sample", min_value=0, value=0, step=50, help="Questions to draw; 0 for all")
+    if cols[4].button("Write", disabled=bool(running), width="stretch"):
         ok, out = now(["golden", "--track", track, *(["--templates", ",".join(chosen)] if chosen and track == "templates" else []),
-                       *(["--approved-only"] if approved else [])])
+                       *(["--approved-only"] if approved else []), *(["--sample", str(sample)] if sample else [])])
         (st.success if ok else st.error)(out)
-    files = sorted(export.GOLDEN.glob("golden-qa_*"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
-    for path in files:
-        a, b = st.columns([4, 1])
-        a.caption(path.name)
-        b.download_button("Download", path.read_bytes(), file_name=path.name, key=f"dl-{path.name}")
+    if sets := export.golden_sets():
+        pick = st.selectbox("Golden set", sets, format_func=lambda p: p.name, key="golden-files")
+        files = [f for f in [pick, *export.downloads(pick)] if f.exists()]
+        files += [f for f in pick.parent.glob(pick.stem + ".*") if f != pick]  # an older set's combined CSV
+        cols = st.columns(len(files) + 1)
+        for col, path in zip(cols, files):
+            rest = path.name[len(pick.stem):]
+            col.download_button(f"set{rest}" if rest.startswith(".") else rest[1:], path.read_bytes(), file_name=path.name, key=f"dl-{path.name}")
+        cols[-1].download_button("all (.zip)", zipped(files), file_name=f"{pick.stem}.zip", key=f"zip-{pick.name}")
     if export.WORKBOOK.exists():
         st.download_button("Workbook (.xlsx)", export.WORKBOOK.read_bytes(), file_name=export.WORKBOOK.name)
 
@@ -359,9 +375,20 @@ def review(st: Any, rows: Any, **_: Any) -> None:
         return
     cols = st.columns([1, 2, 2, 3])
     track = cols[0].radio("Track", ["general", "templates"])
+    only = cols[0].toggle("Sample only", help=f"The {export.REVIEW_SAMPLE} questions whose verdicts measure the track's error rate")
     tmpl_rows = templates.pdf_rows()
     names = sorted(templates.templates())
     chosen = cols[1].multiselect("Templates", names, default=names, disabled=track != "templates")
+    sample: set[str] | None = None
+    if only:  # only the sections, questions and facts of the review sample
+        sample = set(export.review_sample(track))
+        pool = [q for r in questions.question_rows() for q in r["questions"]] if track == "general" else templates.current_questions()
+        touched = {sid for q in pool if q["uid"] in sample
+                   for sid in {q.get("segment_id") or q["question_id"].rsplit(":", 1)[0], *(ev["segment_id"] for ev in q["evidence"])}}
+        used = [s for s in used if s["segment_id"] in touched]
+        if not used:
+            st.info("No questions to review yet")
+            return
     pdf_name = cols[2].selectbox("PDF", sorted({s["file_name"] for s in used}))
     mine = [s for s in used if s["file_name"] == pdf_name]
     sid = cols[3].selectbox("Section", [s["segment_id"] for s in mine],
@@ -389,12 +416,20 @@ def review(st: Any, rows: Any, **_: Any) -> None:
         cat = next((r["sections"].get(sid) for r in tmpl_rows if r["file_name"] == pdf_name), None)
         st.caption(f"Templates: {', '.join(cat['templates']) or 'none'} ({cat['by']})" if cat else "Templates: not run yet")
 
+    if sample is not None:
+        asked = [q for q in asked if q["uid"] in sample]
+        kept = [f for f in kept if f["fact_id"] in {i for q in asked for i in q["fact_ids"]}]
     shown_items = [f["uid"] for f in kept] + [q["uid"] for q in asked]
     done_here = sum(u in reviews for u in shown_items)
     done_all = sum(u in reviews for u in all_items)
     cols = st.columns(2)
     cols[0].progress(done_here / len(shown_items) if shown_items else 0.0, text=f"Section: {done_here} of {len(shown_items)} reviewed")
-    cols[1].progress(done_all / len(all_items) if all_items else 0.0, text=f"Track: {done_all} of {len(all_items)} reviewed")
+    if sample is not None:
+        e = export.error_rate(sorted(sample), reviews)
+        cols[1].progress(e["reviewed"] / e["size"] if e["size"] else 0.0, text=f"Sample: {e['reviewed']} of {e['size']} reviewed"
+                         + (f" · error rate {e['error_rate']:.0%} ({e['interval'][0]:.0%}-{e['interval'][1]:.0%})" if e["reviewed"] else ""))
+    else:
+        cols[1].progress(done_all / len(all_items) if all_items else 0.0, text=f"Track: {done_all} of {len(all_items)} reviewed")
     if said := st.session_state.pop("said-r", None):
         st.error(said)
 
@@ -790,7 +825,7 @@ def compare(st: Any, rows: Any, **_: Any) -> None:
             except config.BenchError as exc:
                 st.error(str(exc))
     st.subheader("Score a results file")
-    goldens = sorted(export.GOLDEN.glob("golden-qa_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    goldens = export.golden_sets()
     if not goldens:
         st.info("No golden sets yet")
         return

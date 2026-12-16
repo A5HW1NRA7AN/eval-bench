@@ -12,7 +12,7 @@ import fcntl
 import hashlib
 import io
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -26,7 +26,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from bench import config
 from bench.checks import all_checks
 from bench.config import DATA_DIR, BenchError
-from bench.evaluate import _git, split_of, test_set_id
+from bench.evaluate import _git, _table, split_of, test_set_id, wilson
 from bench.facts import FACTS
 from bench.llm import TRACE
 from bench.orchestrator import generation_stats, question_stats
@@ -224,8 +224,13 @@ NOTE = ("facts: verified statements; each quote is the PDF's own text, cut by co
         "the same across runs while the content does. split: dev or held-out (whole sections are held out): tune a search "
         "system on dev and report held-out. ai_review: the AI reviewer's flag, advice only. verdict: a person's review "
         "(approved, wrong, needs-fix or unreviewed).")
-COLUMNS = ["kind", "uid", "id", "pdf", "pages", "type", "split", "template", "intent", "subject", "question", "answer", "absent_term",
-           "answerable", "claim", "quote", "fact_uids", "ai_review", "verdict", "note"]
+REVIEW_SAMPLE = 150  # questions per track that people review to measure its error rate
+DOWNLOADS = ("questions.csv", "questions-with-sources.csv", "facts.csv", "stats.md", "stats.json")  # beside <name>.json
+QUESTION_COLUMNS = ["uid", "question", "answer", "type", "split", "answerable"]
+SOURCE_COLUMNS = ["uid", "question_id", "type", "split", "template", "intent", "subject", "question", "answer", "absent_term",
+                  "answerable", "fact_uids", "claims", "pdf", "pages", "section", "quote", "ai_review", "verdict", "note"]
+FACT_COLUMNS = ["uid", "fact_id", "pdf", "pages", "section", "template", "intent", "subject", "topic", "kind", "claim", "quote",
+                "ai_review", "verdict", "note"]
 
 
 @contextmanager
@@ -304,10 +309,127 @@ def steering(names: list[str]) -> dict[str, str | None]:
     return {name: hashlib.sha256(path.read_bytes()).hexdigest()[:12] if path.exists() else None for name, path in files.items()}
 
 
-def golden(track: str, names: list[str] | None = None, approved_only: bool = False) -> tuple[Path, Path]:
-    """The golden set of one track, never mixed: its facts and questions with their evidence, verdicts and a header,
-    in data/golden/golden-qa_<general|templates-a+b>_<n>pdfs_<date>_<id>.json and .csv. The id covers the content and
-    verdicts: an unchanged set reuses its files, and a changed one gets new files, so nothing is overwritten."""
+def home_pdf(q: dict[str, Any], file_of: dict[str, str]) -> str:
+    """The PDF a question comes from: its first evidence's, or its own section's when it has none (unanswerable)."""
+    return file_of.get(q["evidence"][0]["segment_id"] if q["evidence"] else q["question_id"].rsplit(":", 1)[0], "?")
+
+
+def sample_order(questions: list[dict[str, Any]], file_of: dict[str, str], seed: int = 0) -> list[dict[str, Any]]:
+    """The questions in an order whose every prefix is a stratified sample: by PDF, type and split, each stratum in
+    proportion to its size (MAX_PDF_CHARS already keeps one PDF from crowding out the rest). So a larger sample holds a
+    smaller one, an error rate from it needs no weights, and the same questions and seed always give the same order."""
+    unique = {q["uid"]: q for q in questions}
+    strata: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for u in sorted(unique, key=lambda u: uid(seed, u)):
+        strata[(home_pdf(unique[u], file_of), unique[u]["type"], split_of(unique[u]))].append(u)
+    keyed = []
+    for key, members in strata.items():
+        start = int(uid(seed, key)[:8], 16) / 16**8  # where in its first slot the stratum starts
+        keyed += [((i + start) / len(members), uid(seed, u), u) for i, u in enumerate(members)]
+    return [unique[u] for *_, u in sorted(keyed)]
+
+
+def review_sample(track: str) -> list[str]:
+    """The uids of the track's review sample: the first REVIEW_SAMPLE questions of its sample order (seed 0) over all its
+    questions (every template, whatever a set or view picks), the ones people review to measure its error rate. It
+    changes only when the questions do."""
+    _, questions, *_ = _track(track, [])
+    file_of = {s["segment_id"]: s["file_name"] for s in read_jsonl(SEGMENTS, missing_ok=True)}
+    return [q["uid"] for q in sample_order(questions, file_of)[:REVIEW_SAMPLE]]
+
+
+def error_rate(sample: list[str], reviews: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Of the review sample, how many questions people reviewed, and the share they found wrong or needing a fix, with
+    its 95% (Wilson) interval."""
+    verdicts = [reviews[u]["verdict"] for u in sample if u in reviews]
+    errors = sum(v != "approved" for v in verdicts)
+    lo, hi = wilson(errors, len(verdicts))
+    return {"size": len(sample), "reviewed": len(verdicts), "errors": errors,
+            "error_rate": round(errors / len(verdicts), 3) if verdicts else None,
+            "interval": [round(lo, 3), round(hi, 3)] if verdicts else None}
+
+
+def golden_sets() -> list[Path]:
+    """Every golden set's JSON in data/golden/, newest first (not the stats files beside them)."""
+    return sorted((p for p in GOLDEN.glob("golden-qa_*.json") if not p.stem.endswith("_stats")),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def downloads(json_path: Path) -> list[Path]:
+    """The files beside a golden set's JSON: its questions alone, its questions with their sources, its facts, its stats."""
+    return [json_path.with_name(f"{json_path.stem}_{d}") for d in DOWNLOADS]
+
+
+def write_downloads(json_path: Path, data: dict[str, Any]) -> None:
+    """A golden set's downloads, from its content alone, so an older set gets them too. Only missing ones are written:
+    no golden file is ever overwritten."""
+    h, facts, questions = data["golden"], data["facts"], data["questions"]
+    skip = ("topic",) if h["track"] == "templates" else ("template", "intent", "subject")
+    claim, section = {f["uid"]: f["claim"] for f in facts}, {f["segment_id"]: f["section"] for f in facts}
+    sources = [{**q, "fact_uids": ", ".join(q["fact_uids"]),
+                "claims": "\n---\n".join(q.get("claims") or [claim.get(u, "") for u in q["fact_uids"]]),
+                "pdf": "; ".join(dict.fromkeys(ev["pdf"] for ev in q["evidence"])), "pages": _pages([ev["pages"] for ev in q["evidence"]]),
+                "section": "; ".join(dict.fromkeys(ev.get("section") or section.get(ev["segment_id"], ev["segment_id"]) for ev in q["evidence"])),
+                "quote": "\n---\n".join(ev["quote"] for ev in q["evidence"])} for q in questions]
+    texts = {"questions.csv": _csv(questions, QUESTION_COLUMNS),
+             "questions-with-sources.csv": _csv(sources, [c for c in SOURCE_COLUMNS if c not in skip]),
+             "facts.csv": _csv([{**f, "pages": _pages([f["pages"]])} for f in facts], [c for c in FACT_COLUMNS if c not in skip]),
+             "stats.md": stats_page(h), "stats.json": json.dumps(h, indent=1, ensure_ascii=False)}
+    for path, d in zip(downloads(json_path), DOWNLOADS):
+        if not path.exists():
+            write_text(path, texts[d])
+
+
+def _csv(rows: list[dict[str, Any]], columns: list[str]) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(columns)
+    writer.writerows([_safe(row.get(c)) for c in columns] for row in rows)
+    return buffer.getvalue()
+
+
+def stats_page(h: dict[str, Any]) -> str:
+    """A golden set's header as a page: what it holds, its review sample's error rate, and how it was made. Headers of
+    older sets lack some parts, which are left out."""
+    c, sample, review = h["counts"], h.get("sample"), h.get("review")
+    lines = [f"# {h['name']}", "",
+             f"The {h['track']} track" + (f" (templates {', '.join(h['templates'])})" if h.get("templates") else "")
+             + (", approved items only" if h.get("approved_only") else "")
+             + (f", a sample of {sample['size']} of its {sample['of']} questions (seed {sample['seed']})" if sample else "")
+             + f": **{c['questions']} questions** ({c['answerable']} answerable) and **{c['facts']} facts**. Written "
+             f"{h['created'].replace('T', ' ')} in workspace {h['workspace']}, code {h['code']}, by {', '.join(h['models'])}.", ""]
+    if review:
+        rate = (f": error rate **{review['error_rate']:.0%}** (95% interval {review['interval'][0]:.0%}-{review['interval'][1]:.0%})"
+                if review["reviewed"] else "")
+        lines += ["## Review", "", f"The review sample holds {review['size']} questions; {review['reviewed']} are reviewed, "
+                  f"{review['errors']} of them wrong or needing a fix{rate}.", ""]
+    if c.get("by_pdf"):
+        lines += ["## By PDF", "", *_table([{"pdf": k, **v} for k, v in c["by_pdf"].items()]), ""]
+    for title, key in (("By type", "by_type"), ("By split", "by_split"), ("By template", "by_template"), ("By intent", "by_intent")):
+        if c.get(key):
+            lines += [f"## {title}", "", *_table([{title[3:]: k, "questions": n} for k, n in c[key].items()]), ""]
+    if c.get("verdicts"):
+        lines += ["## Verdicts (facts and questions)", "", *_table([{"verdict": k, "items": n} for k, n in c["verdicts"].items()]), ""]
+    lines += ["## Generation", "", *(f"- {k}: {v}" for k, v in _flat(h.get("generation", {}))), ""]
+    if h.get("corpus"):
+        lines += ["## Corpus", "", *_table([{"pdf": p["file_name"], "pages": p["pages"],
+                                              "statuses": ", ".join(f"{s} {n}" for s, n in p["status"].items())} for p in h["corpus"]]), ""]
+    if h.get("config"):
+        lines += ["## Config", "", *_table([{"file": k, "sha256": v or "missing"} for k, v in h["config"].items()]), ""]
+    return "\n".join(lines)
+
+
+def _flat(tree: dict[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
+    """('questions.kept', 301) pairs from nested numbers."""
+    return [pair for k, v in tree.items() for pair in (_flat(v, f"{prefix}{k}.") if isinstance(v, dict) and v else [(f"{prefix}{k}", v)])]
+
+
+def golden(track: str, names: list[str] | None = None, approved_only: bool = False, sample: int = 0, seed: int = 0) -> Path:
+    """The golden set of one track, never mixed: its questions and facts with their evidence, verdicts and a header, in
+    data/golden/golden-qa_<general|templates-a+b>[_sample<n>]_<n>pdfs_<date>_<id>.json, with its downloads beside it. With
+    `sample`, the first that many questions of the sample order (and their facts). The id covers the content, the verdicts
+    and the sample: an unchanged set reuses its files (writing any missing download), and a changed one gets new files, so
+    nothing is overwritten."""
     if track not in TRACKS:
         raise BenchError(f"track must be {' or '.join(TRACKS)}")
     stages = ["segment", "facts", "questions"] if track == "general" else ["segment", "templates"]
@@ -321,7 +443,7 @@ def golden(track: str, names: list[str] | None = None, approved_only: bool = Fal
     segments = {s["segment_id"]: s for s in read_jsonl(SEGMENTS, missing_ok=True)}
     corpus = [{k: r[k] for k in ("file_name", "doc_id", "pages", "status")} for r in read_jsonl(INGEST, missing_ok=True)]  # every PDF read
     doc_ids = {r["file_name"]: r["doc_id"] for r in corpus}
-    uid_of = {f["fact_id"]: f["uid"] for f in facts}
+    uid_of, claim_of = {f["fact_id"]: f["uid"] for f in facts}, {f["fact_id"]: f["claim"] for f in facts}
 
     def judged(item: dict[str, Any]) -> dict[str, Any]:
         v = verdicts.get(item["uid"], {})
@@ -337,50 +459,63 @@ def golden(track: str, names: list[str] | None = None, approved_only: bool = Fal
         **({"template": q["template"], "intent": q["intent"], "subject": q["subject"]} if track == "templates" else {}),
         "question": q["question"], "answer": q.get("answer") or None, "absent_term": q.get("absent_term") or None,
         "answerable": bool(q["evidence"]), "fact_uids": [uid_of.get(i, i) for i in q["fact_ids"]],
-        "evidence": [{"pdf": segments[ev["segment_id"]]["file_name"], "segment_id": ev["segment_id"], "pages": ev["pages"],
-                      "quote": ev["quote"], "start": ev["start"], "end": ev["end"]} for ev in q["evidence"]],
+        "claims": [claim_of.get(i, "") for i in q["fact_ids"]],  # so a set without some of these facts still shows them
+        "evidence": [{"pdf": segments[ev["segment_id"]]["file_name"], "segment_id": ev["segment_id"], "section": segments[ev["segment_id"]]["title"],
+                      "pages": ev["pages"], "quote": ev["quote"], "start": ev["start"], "end": ev["end"]} for ev in q["evidence"]],
         **judged(q)} for q in questions}.values())
+    file_of = {sid: s["file_name"] for sid, s in segments.items()}
+    checked = review_sample(track)  # the whole track's, whatever this set keeps
+    review = {"sample": checked, **error_rate(checked, verdicts)}
     if approved_only:
         fact_items = [f for f in fact_items if f["verdict"] == "approved"]
         question_items = [q for q in question_items if q["verdict"] == "approved"]
         if not question_items:
             raise BenchError("no approved questions in this track yet: review them first (`bench review`)")
+    drawn = None
+    if sample:
+        if not 0 < sample <= len(question_items):
+            raise BenchError(f"--sample must be between 1 and the set's {len(question_items)} questions")
+        drawn = {"size": sample, "seed": seed, "of": len(question_items), "stratified_by": "PDF, type and split"}
+        question_items = sample_order(question_items, file_of, seed)[:sample]
+        used = {u for q in question_items for u in q["fact_uids"]}
+        fact_items = [f for f in fact_items if f["uid"] in used]
+    reviewed = [(u, verdicts[u]["verdict"]) for u in checked if u in verdicts]
     gid = uid(track, chosen, approved_only, [(f["uid"], f["verdict"], f["note"]) for f in fact_items],
-              [(q["uid"], q["verdict"], q["note"]) for q in question_items])
+              [(q["uid"], q["verdict"], q["note"]) for q in question_items],
+              *([{"sample": sample, "seed": seed}] if sample else []), *([{"reviewed": reviewed}] if reviewed else []))
     if done := sorted(GOLDEN.glob(f"golden-qa_*_{gid}.json")):
+        write_downloads(done[0], json.loads(done[0].read_text()))
         print(f"unchanged since {done[0].name}")
-        return done[0], done[0].with_suffix(".csv")
+        return done[0]
     pdfs = sorted({f["pdf"] for f in fact_items} | {ev["pdf"] for q in question_items for ev in q["evidence"]})
-    name = f"golden-qa_{'general' if track == 'general' else 'templates-' + '+'.join(chosen)}_{len(pdfs)}pdfs_{date.today().isoformat()}_{gid}"
+    name = (f"golden-qa_{'general' if track == 'general' else 'templates-' + '+'.join(chosen)}{f'_sample{sample}' if sample else ''}"
+            f"_{len(pdfs)}pdfs_{date.today().isoformat()}_{gid}")
+    by_pdf = defaultdict(lambda: {"facts": 0, "questions": 0})
+    for f in fact_items:
+        by_pdf[f["pdf"]]["facts"] += 1
+    for q in question_items:
+        by_pdf[home_pdf(q, file_of)]["questions"] += 1
     header = {
-        "id": gid, "name": name, "track": track, "templates": chosen or None, "approved_only": approved_only,
+        "id": gid, "name": name, "track": track, "templates": chosen or None, "approved_only": approved_only, "sample": drawn,
         "created": datetime.now().isoformat(timespec="seconds"), "workspace": config.WORKSPACE or "main", "code": _git(),
         "config": steering(sorted(templates()) if track == "templates" else []),  # categorising reads every final template
         "models": models, "pdfs": [{"file_name": n, "doc_id": doc_ids.get(n)} for n in pdfs],
         "corpus": corpus, "question_set": test_set_id(question_items),
         "counts": {"facts": len(fact_items), "questions": len(question_items), "answerable": sum(q["answerable"] for q in question_items),
-                   "by_type": dict(Counter(q["type"] for q in question_items)), "by_split": dict(Counter(q["split"] for q in question_items)),
-                   **({"by_intent": dict(Counter(f"{q['template']}.{q['intent']}" for q in question_items))} if track == "templates" else {}),
+                   "by_pdf": dict(sorted(by_pdf.items())), "by_type": dict(Counter(q["type"] for q in question_items)),
+                   "by_split": dict(Counter(q["split"] for q in question_items)),
+                   **({"by_template": dict(Counter(q["template"] for q in question_items)),
+                       "by_intent": dict(Counter(f"{q['template']}.{q['intent']}" for q in question_items))} if track == "templates" else {}),
                    "verdicts": dict(Counter(x["verdict"] for x in fact_items + question_items))},
-        "generation": generation, "note": NOTE}
-    json_path, csv_path = GOLDEN / f"{name}.json", GOLDEN / f"{name}.csv"
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    writer.writerow(COLUMNS)
-    for f in fact_items:
-        flat = {**f, "kind": "fact", "id": f["fact_id"], "pages": _pages([f["pages"]])}
-        writer.writerow([_safe(flat.get(c)) for c in COLUMNS])
-    for q in question_items:
-        flat = {**q, "kind": "question", "id": q["question_id"], "pdf": "; ".join(sorted({ev["pdf"] for ev in q["evidence"]})),
-                "pages": _pages([ev["pages"] for ev in q["evidence"]]), "quote": "\n---\n".join(ev["quote"] for ev in q["evidence"]),
-                "fact_uids": ", ".join(q["fact_uids"])}
-        writer.writerow([_safe(flat.get(c)) for c in COLUMNS])
-    write_text(csv_path, buffer.getvalue())
-    write_text(json_path, json.dumps({"golden": header, "facts": fact_items, "questions": question_items}, indent=1,
-                                     ensure_ascii=False))  # last: a set is found by its JSON, so its CSV is there too
-    print(f"wrote {json_path.name} and .csv: {len(fact_items)} facts, {len(question_items)} questions"
-          + (f" (templates {', '.join(chosen)})" if chosen else ""))
-    return json_path, csv_path
+        "review": review, "generation": generation, "note": NOTE}
+    json_path = GOLDEN / f"{name}.json"
+    data = {"golden": header, "questions": question_items, "facts": fact_items}
+    write_text(json_path, json.dumps(data, indent=1, ensure_ascii=False))
+    write_downloads(json_path, data)  # after the JSON: a stop in between is mended by the next `bench golden`, which writes missing ones
+    print(f"wrote {json_path.name} and its downloads: {len(question_items)} questions, {len(fact_items)} facts"
+          + (f" (templates {', '.join(chosen)})" if chosen else "")
+          + (f"; error rate {review['error_rate']:.0%} from {review['reviewed']} reviewed" if review["reviewed"] else ""))
+    return json_path
 
 
 def _pages(spans: list[list[int]]) -> str:

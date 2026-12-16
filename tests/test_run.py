@@ -1,9 +1,12 @@
 """End to end: `bench run` on a small generated PDF, with fake agents, an in-memory Qdrant and fake embeddings
 (see conftest.py), plus the safety net around it: the run lock, failing sections, outages and atomic writes."""
 
+import csv
 import hashlib
+import io
 import json
 import re
+from collections import Counter
 
 import pymupdf
 import pytest
@@ -16,6 +19,7 @@ from typer.testing import CliRunner
 from bench import cli, config, export, facts, llm, pdf, questions, segments, templates
 from bench.checks import all_checks
 from bench.config import BenchError
+from bench.evaluate import wilson
 
 PAGES = ["Calves should get colostrum within two hours of birth. Colostrum gives the newborn calf antibodies against "
          "common infections and diseases, so the first feed matters a great deal for its health and growth.",
@@ -23,6 +27,10 @@ PAGES = ["Calves should get colostrum within two hours of birth. Colostrum gives
          "should always be available, because a milking cow drinks a lot of it every day in summer and winter alike.",
          "Sheds should be cleaned every day and the floor kept dry. A dry floor prevents hoof problems and mastitis, "
          "and good drainage keeps flies away from the animals and from the milk they give to the dairy farmer."]
+
+
+def _rows(path):
+    return list(csv.DictReader(io.StringIO(path.read_text())))
 
 
 def _pdf(path):
@@ -96,7 +104,7 @@ def test_bench_run_end_to_end(book):
     assert len(calls) == len({r["role"] for r in calls}) and not any(r["failed"] for r in calls)
 
     # bench run wrote one golden set per track, never mixed
-    general_set, template_set = (json.loads(next((config.DATA_DIR / "golden").glob(f"golden-qa_{label}_1pdfs_*.json")).read_text())
+    general_set, template_set = (json.loads(next(p for p in export.golden_sets() if p.name.startswith(f"golden-qa_{label}_1pdfs_")).read_text())
                                  for label in ("general", "templates-animal_care"))
     assert general_set["golden"]["track"] == "general" and general_set["golden"]["generation"]["items_by"] == {"orchestrator": 1}
     doc_id = hashlib.sha256((pdf.PDF_DIR / "book.pdf").read_bytes()).hexdigest()
@@ -115,15 +123,31 @@ def test_bench_run_end_to_end(book):
     assert template_set["golden"]["counts"]["by_intent"] == {"animal_care.prevention": 1} and len(template_set["facts"]) == 1
     generation = template_set["golden"]["generation"]
     assert generation["questions"]["kept"] == 1 and generation["picks"] == {"orchestrator": 1} and generation["cells"] == 1
-    csv_text = next((config.DATA_DIR / "golden").glob("golden-qa_general_*.csv")).read_text()
-    assert csv_text.startswith("kind,uid,id,pdf,pages") and "\nfact," in csv_text and "\nquestion," in csv_text
+    # beside each set's JSON (questions first): its questions alone, with their sources, its facts and its stats
+    (general_json,) = [p for p in export.golden_sets() if "_general_" in p.name]  # the stats JSON isn't a set
+    assert list(json.loads(general_json.read_text())) == ["golden", "questions", "facts"]
+    assert sorted(p.name for p in general_json.parent.glob(general_json.stem + "*")) == sorted(
+        [general_json.name, *(p.name for p in export.downloads(general_json))])
+    alone, sources, facts_csv = (_rows(p) for p in export.downloads(general_json)[:3])
+    q, f = general_set["questions"][0], general_set["facts"][0]
+    assert alone == [{"uid": q["uid"], "question": q["question"], "answer": "within two hours of birth", "type": "direct",
+                      "split": q["split"], "answerable": "True"}]
+    assert "template" not in sources[0] and sources[0]["claims"] == f["claim"] and sources[0]["quote"] == f["quote"]
+    assert sources[0]["pdf"] == "book.pdf" and sources[0]["section"] == f["section"] and sources[0]["pages"] == "1"
+    assert facts_csv[0]["claim"] == f["claim"] and facts_csv[0]["topic"] == "colostrum timing" and "template" not in facts_csv[0]
+    stats = export.downloads(general_json)[3].read_text()
+    assert "## Review" in stats and "## By PDF" in stats and "| book.pdf | 1 | 1 |" in stats and "## Config" in stats
+    assert json.loads(export.downloads(general_json)[4].read_text()) == general_set["golden"]
+    assert general_set["golden"]["review"] == {"sample": [q["uid"]], "size": 1, "reviewed": 0, "errors": 0, "error_rate": None, "interval": None}
+    (template_json,) = [p for p in export.golden_sets() if "_templates-" in p.name]
+    assert {"template", "intent", "subject"} <= set(_rows(export.downloads(template_json)[2])[0]) and "topic" not in _rows(export.downloads(template_json)[2])[0]
 
     # any system's results are scored against a golden set by the text it returned
     q = general_set["questions"][0]
     results = config.DATA_DIR / "system.jsonl"
     results.write_text(json.dumps({"uid": q["uid"], "passages": [{"text": "Unrelated.", "score": 0.9}, {"text": q["evidence"][0]["quote"], "score": 0.5}],
                                    "answer": q["answer"], "used": [2]}) + "\n")
-    golden_file = next((config.DATA_DIR / "golden").glob("golden-qa_general_*.json"))
+    golden_file = general_json
     scored = CliRunner().invoke(cli.app, ["score", str(results), "--golden", str(golden_file), "--name", "made-up"])
     assert scored.exit_code == 0, scored.output
     assert "| all | 1 | 0.00 | 1.00 |" in scored.output and "right, from a passage that holds the answer | 1 | 1.00" in scored.output
@@ -140,29 +164,67 @@ def test_bench_run_end_to_end(book):
 def test_a_golden_set_holds_one_track_carries_verdicts_and_is_never_rewritten(book):
     assert CliRunner().invoke(cli.app, ["run", "--track", "templates"]).exit_code == 0
     assert not (config.DATA_DIR / "questions.jsonl").exists()  # the templates track runs no general stage
-    (first,) = (config.DATA_DIR / "golden").glob("golden-qa_templates-animal_care_*.json")
+    (first,) = export.golden_sets()
     golden = json.loads(first.read_text())
     question, fact = golden["questions"][0], golden["facts"][0]
     runner = CliRunner()
+    export.downloads(first)[0].unlink()  # say, a set written before downloads existed
+    result = runner.invoke(cli.app, ["golden", "--track", "templates"])
+    assert "unchanged since" in result.output and export.downloads(first)[0].exists()  # the missing download is written
     assert runner.invoke(cli.app, ["golden", "--track", "templates", "--approved-only"]).exit_code == 1  # nothing approved yet
     assert runner.invoke(cli.app, ["review", "nosuchuid00", "--verdict", "approved"]).exit_code == 1
     assert runner.invoke(cli.app, ["review", question["uid"], fact["uid"], "--verdict", "approved", "--note", "checked p1"]).exit_code == 0
     assert runner.invoke(cli.app, ["golden", "--track", "templates", "--templates", "nosuch"]).exit_code == 1
     assert runner.invoke(cli.app, ["golden", "--track", "general", "--templates", "animal_care"]).exit_code == 1
     assert runner.invoke(cli.app, ["golden", "--track", "templates", "--approved-only"]).exit_code == 0
-    approved = [p for p in (config.DATA_DIR / "golden").glob("*.json") if p != first]
+    approved = [p for p in export.golden_sets() if p != first]
     assert len(approved) == 1 and first.read_text() == json.dumps(golden, indent=1, ensure_ascii=False)  # a new file; the old one untouched
     kept = json.loads(approved[0].read_text())
     assert kept["golden"]["approved_only"] and kept["questions"][0]["verdict"] == "approved" and kept["questions"][0]["note"] == "checked p1"
     assert kept["golden"]["counts"]["verdicts"] == {"approved": 2} and kept["golden"]["question_set"] == golden["golden"]["question_set"]
+    assert kept["golden"]["review"] == {"sample": [question["uid"]], "size": 1, "reviewed": 1, "errors": 0, "error_rate": 0.0,
+                                        "interval": [0.0, round(wilson(0, 1)[1], 3)]}
     assert runner.invoke(cli.app, ["golden", "--track", "templates", "--approved-only"]).exit_code == 0  # unchanged: reused
-    assert len(list((config.DATA_DIR / "golden").glob("*.json"))) == 2
+    assert len(export.golden_sets()) == 2
     reviews = json.loads((config.DATA_DIR / "reviews.json").read_text())
     assert reviews[question["uid"]]["text"] == question["question"] and reviews[fact["uid"]]["kind"] == "fact"
     assert reviews[question["uid"]]["id"] == question["question_id"]  # so a later version at that id can show it
     assert runner.invoke(cli.app, ["review", question["uid"], "--verdict", "clear"]).exit_code == 0
     assert question["uid"] not in json.loads((config.DATA_DIR / "reviews.json").read_text())
 
+    assert runner.invoke(cli.app, ["review", question["uid"], "--verdict", "wrong"]).exit_code == 0
+    assert runner.invoke(cli.app, ["golden", "--track", "templates", "--sample", "2"]).exit_code == 1  # the set holds 1 question
+    assert runner.invoke(cli.app, ["golden", "--track", "templates", "--sample", "1"]).exit_code == 0
+    (drawn,) = [json.loads(p.read_text())["golden"] for p in export.golden_sets() if "_sample1_" in p.name]
+    assert drawn["sample"] == {"size": 1, "seed": 0, "of": 1, "stratified_by": "PDF, type and split"}
+    assert drawn["review"]["error_rate"] == 1.0 and drawn["id"] not in (golden["golden"]["id"], kept["golden"]["id"])
+
+
+def test_a_sample_is_stratified_in_proportion_and_the_same_for_the_same_seed():
+    sizes = {"a": 120, "b": 60, "c": 20}  # several large PDFs: each keeps its share
+    file_of = {f"{p}-{s:02d}": f"{p}.pdf" for p in sizes for s in range(1, 11)}
+    questions = [{"uid": f"u{p}{i:03d}", "question_id": f"{p}-{i % 10 + 1:02d}:q{i}", "type": ("direct", "keyword")[i % 2],
+                  "evidence": [{"segment_id": f"{p}-{i % 10 + 1:02d}"}]} for p, n in sizes.items() for i in range(n)]
+    order = export.sample_order(questions, file_of)
+    assert sorted(q["uid"] for q in order) == sorted(q["uid"] for q in questions)
+    assert [q["uid"] for q in order] == [q["uid"] for q in export.sample_order(questions[::-1], file_of)]  # input order doesn't matter
+    assert order != export.sample_order(questions, file_of, seed=1)
+    first = Counter(file_of[q["evidence"][0]["segment_id"]] for q in order[:50])
+    assert abs(first["a.pdf"] - 30) <= 2 and abs(first["b.pdf"] - 15) <= 2 and abs(first["c.pdf"] - 5) <= 2
+    assert abs(Counter(q["type"] for q in order[:50])["direct"] - 25) <= 2
+
+
+def test_stats_of_an_older_set_leave_out_what_its_header_lacks():
+    old = {"name": "golden-qa_general_1pdfs_2026-12-07_abc", "track": "general", "created": "2026-12-07T10:00:00", "workspace": "main",
+           "code": "5ecbecf", "models": ["gemma-4-31b-it"], "counts": {"facts": 1, "questions": 1, "answerable": 1, "by_type": {"direct": 1}},
+           "generation": {"facts": {"kept": 1}}}
+    page = export.stats_page(old)
+    assert "**1 questions**" in page and "| direct | 1 |" in page and "- facts.kept: 1" in page and "## Review" not in page
+    q = {"uid": "q1", "question_id": "s-01:q01", "type": "direct", "split": "dev", "question": "Q?", "answer": "A", "answerable": True,
+         "fact_uids": ["f1"], "claims": ["A claim the set left out."], "verdict": "approved", "note": "",
+         "evidence": [{"pdf": "x.pdf", "segment_id": "s-01", "section": "One", "pages": [2, 2], "quote": "A."}]}
+    export.write_downloads(config.DATA_DIR / "golden" / "g.json", {"golden": {**old, "counts": old["counts"]}, "questions": [q], "facts": []})
+    assert _rows(config.DATA_DIR / "golden" / "g_questions-with-sources.csv")[0]["claims"] == "A claim the set left out."
 
 
 def test_errors_are_one_line_and_the_lock_stops_a_second_writer(book):
@@ -223,7 +285,7 @@ def test_the_golden_sets_are_written_before_the_workbook(book, monkeypatch):
     monkeypatch.setattr(export, "run_export", broken)
     result = CliRunner().invoke(cli.app, ["run"])
     assert result.exit_code == 1 and isinstance(result.exception, MemoryError)
-    assert len(list((config.DATA_DIR / "golden").glob("golden-qa_*.json"))) == 2  # both tracks' sets are safe
+    assert len(export.golden_sets()) == 2  # both tracks' sets are safe
 
 
 def test_a_toc_outage_saves_nothing_but_an_unreadable_toc_falls_back(book, monkeypatch):
