@@ -100,7 +100,7 @@ The agents write; code decides what is kept.
 - **Each type has its own rules.** For example, a keyword query is 2–8 words, a precise answer holds a number, and a paraphrase borrows at most half of its quote's content words.
 - **AI review is advice only.** A reviewer agent can reword or flag a question; its flags are recorded and reported, but only the audit decides.
 - **People review too.** The UI's Review tab shows each section's text with every fact the agents took highlighted, and why they took it; it records your verdict on each fact and question (approved, wrong or needs fix, with a note), as `bench review` does. Golden sets carry the verdicts and can keep approved items only. A verdict never changes what is generated.
-- **Never tuned to the search.** No question is kept or dropped because of how a search did on it. Prompts change only on generation numbers: audit pass rates, coverage and repairs.
+- **Never tuned to the search.** No question is kept or dropped because of how a search did on it. Prompts change only on generation numbers, which `bench quality` measures by code from the saved rows: audit pass rates, repairs, duplicates, coverage, and the error rate people find.
 - **Traceable and repeatable.** Rejected items are kept with their reason. Every kept fact and question has a content id that stays the same across runs, and each saved row carries a fingerprint of what made it, so a change redoes exactly the rows it affects.
 
 <details>
@@ -236,6 +236,7 @@ bench/                  the pipeline, one flat package
   verify.py             the regex audit
   evaluate.py           bench score and bench compare: any system's results against a golden set
   checks.py             bench check
+  quality.py            bench quality: how well the agents did, measured by code from the rows
   export.py             bench export, bench golden (golden sets), bench review (verdicts)
   ui.py                 bench ui (Streamlit)
 tests/                  offline tests: no LLM needed

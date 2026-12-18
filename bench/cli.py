@@ -1,5 +1,5 @@
 """`bench` command line: the pipeline stages (segment, facts, questions, templates run, or a track's stages with run),
-then checks, the workbook, golden sets and your verdicts, scoring a system's results against a golden set,
+then checks, quality, the workbook, golden sets and your verdicts, scoring a system's results against a golden set,
 comparisons, template and group settings, and the web UI."""
 
 from __future__ import annotations
@@ -390,6 +390,25 @@ def compare(a: str = typer.Argument(..., help="A run in data/runs/, or 'list' to
     text = compare_runs(a, b)
     write_text(config.DATA_DIR / "compare.md", text)
     typer.echo(text)
+
+
+@app.command()
+@_command()
+def quality(name: str = typer.Option("", help="A short name for this measurement (e.g. baseline)"),
+            compare: tuple[str, str] = typer.Option((None, None), help="Two measurements in data/quality/ (a unique part of each "
+                                                                       "name, or a file's path): what changed from the first to the second")) -> None:
+    """How well the agents did, measured by code from the saved rows (no LLM): per track, shares with 95% intervals ->
+    data/quality/<run>.json. Agent changes are judged on these and on your verdicts, never on retrieval scores."""
+    from bench import quality as q
+
+    if compare[0]:
+        if name:
+            raise BenchError("--name names a new measurement; --compare only reads two")
+        typer.echo(q.compare(*compare))
+        return
+    with _writing("quality"):
+        path = q.measure(name)
+    typer.echo(q.report(q.load(str(path))) + f"\n\nkept in {path}")
 
 
 @app.command()
