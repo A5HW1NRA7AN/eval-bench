@@ -31,6 +31,7 @@ from bench.facts import FACTS
 from bench.llm import TRACE
 from bench.orchestrator import generation_stats, question_stats
 from bench.pdf import PAGES, read_jsonl, write_text
+from bench.quality import METRICS, table
 from bench.questions import VOCAB, question_rows
 from bench.segments import INGEST, SEGMENTS
 from bench.templates import TEMPLATES_DIR, TOPICS, current_questions, pdf_rows, templates
@@ -411,6 +412,8 @@ def stats_page(h: dict[str, Any]) -> str:
     if c.get("verdicts"):
         lines += ["## Verdicts (facts and questions)", "", *_table([{"verdict": k, "items": n} for k, n in c["verdicts"].items()]), ""]
     lines += ["## Generation", "", *(f"- {k}: {v}" for k, v in _flat(h.get("generation", {}))), ""]
+    if h.get("quality"):
+        lines += ["## Quality (`bench quality`, of the whole track)", "", *table(h["quality"]), ""]
     if h.get("corpus"):
         lines += ["## Corpus", "", *_table([{"pdf": p["file_name"], "pages": p["pages"],
                                               "statuses": ", ".join(f"{s} {n}" for s, n in p["status"].items())} for p in h["corpus"]]), ""]
@@ -507,7 +510,7 @@ def golden(track: str, names: list[str] | None = None, approved_only: bool = Fal
                    **({"by_template": dict(Counter(q["template"] for q in question_items)),
                        "by_intent": dict(Counter(f"{q['template']}.{q['intent']}" for q in question_items))} if track == "templates" else {}),
                    "verdicts": dict(Counter(x["verdict"] for x in fact_items + question_items))},
-        "review": review, "generation": generation, "note": NOTE}
+        "review": review, "generation": generation, "quality": METRICS[track](), "note": NOTE}  # both of the whole track
     json_path = GOLDEN / f"{name}.json"
     data = {"golden": header, "questions": question_items, "facts": fact_items}
     write_text(json_path, json.dumps(data, indent=1, ensure_ascii=False))

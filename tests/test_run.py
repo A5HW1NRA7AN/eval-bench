@@ -142,6 +142,20 @@ def test_bench_run_end_to_end(book):
     (template_json,) = [p for p in export.golden_sets() if "_templates-" in p.name]
     assert {"template", "intent", "subject"} <= set(_rows(export.downloads(template_json)[2])[0]) and "topic" not in _rows(export.downloads(template_json)[2])[0]
 
+    # the agents' quality, measured by code from the rows; each golden header carries its track's
+    measured = CliRunner().invoke(cli.app, ["quality", "--name", "base"])
+    assert measured.exit_code == 0, measured.output
+    (kept,) = (config.DATA_DIR / "quality").glob("*-base.json")
+    m = json.loads(kept.read_text())
+    general, topical = ({(x["stage"], x["metric"]): x for x in m["tracks"][t]} for t in ("general", "templates"))
+    assert (general[("facts", "kept by the audit")]["k"], general[("facts", "kept by the audit")]["n"]) == (1, 1) and m["left_out"] == {}
+    assert general[("questions", "direct items filled")]["value"] == 1.0 and general[("plan", "plan calls with no usable answer (code planned them)")]["k"] == 0
+    assert general[("review", "sample questions people found wrong or needing a fix")]["value"] is None  # nothing reviewed yet
+    assert topical[("questions", "kept by the audit")]["value"] == 1.0 and topical[("intents", "stated intents covered by a question")]["k"] == 1
+    assert m["tracks"]["general"][:-1] == general_set["golden"]["quality"] and m["tracks"]["templates"][:-1] == template_set["golden"]["quality"]
+    assert "## Quality" in stats and "| facts | kept by the audit | 100.0% (1/1) | facts tried |" in stats
+    assert "# Quality" in measured.output and "kept in" in measured.output
+
     # any system's results are scored against a golden set by the text it returned
     q = general_set["questions"][0]
     results = config.DATA_DIR / "system.jsonl"
@@ -198,6 +212,14 @@ def test_a_golden_set_holds_one_track_carries_verdicts_and_is_never_rewritten(bo
     (drawn,) = [json.loads(p.read_text())["golden"] for p in export.golden_sets() if "_sample1_" in p.name]
     assert drawn["sample"] == {"size": 1, "seed": 0, "of": 1, "stratified_by": "PDF, type and split"}
     assert drawn["review"]["error_rate"] == 1.0 and drawn["id"] not in (golden["golden"]["id"], kept["golden"]["id"])
+
+    assert runner.invoke(cli.app, ["quality", "--name", "templates-only"]).exit_code == 0  # a track that fails its checks is left out
+    (path,) = (config.DATA_DIR / "quality").glob("*-templates-only.json")
+    measured = json.loads(path.read_text())
+    assert list(measured["tracks"]) == ["templates"] and measured["left_out"] == {"general": "facts: facts.jsonl exists"}
+    assert measured["tracks"]["templates"][-1] == {"stage": "review", "metric": "sample questions people found wrong or needing a fix",
+                                                       "k": 1, "n": 1, "of": "reviewed sample questions", "value": 1.0,
+                                                       "interval": [round(wilson(1, 1)[0], 4), 1.0], "better": "lower"}
 
 
 def test_a_sample_is_stratified_in_proportion_and_the_same_for_the_same_seed():

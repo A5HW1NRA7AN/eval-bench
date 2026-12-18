@@ -136,6 +136,8 @@ A library of dozens of PDFs takes hours of model time. To get through it in one 
 
 ```bash
 uv run bench check                                          # every stage's saved output, without the LLM (or one stage: bench check facts)
+uv run bench quality --name baseline                        # how well the agents did, by code from the rows -> data/quality/
+uv run bench quality --compare baseline after               # what changed between two measurements, with 95% intervals
 uv run bench export                                         # everything in one workbook: data/bench.xlsx
 uv run bench golden --track general                         # the general track's golden set
 uv run bench golden --track templates                       # the templates track: every switched-on template
@@ -147,7 +149,7 @@ uv run bench golden --track general --sample 300            # a stratified sampl
 
 **A golden set** is what you hand over: one track's questions and facts, never both tracks in one file. It is written to `data/golden/` as JSON, named after what it holds, for example `golden-qa_templates-animal_care_4pdfs_2026-12-07_56d517a0d433.json`:
 - **Name:** the track (and its templates), the sample size if drawn, how many PDFs, the date, and an id computed from the content, the verdicts and the sample.
-- **JSON:** a `golden` header, then `questions` (answer, evidence, the facts they come from, split, verdict) and `facts` (claim, verbatim quote, PDF, pages, position). The header holds the track, templates, PDFs, models and code version; counts by PDF, type, template, intent, split and verdict; the review sample and its error rate (below); the generation numbers; `corpus`, every PDF read with its doc_id and its pages by status; and `config`, a hash of `question_types.toml`, `vocab.toml`, `topics.json` and, for the templates track, every final template.
+- **JSON:** a `golden` header, then `questions` (answer, evidence, the facts they come from, split, verdict) and `facts` (claim, verbatim quote, PDF, pages, position). The header holds the track, templates, PDFs, models and code version; counts by PDF, type, template, intent, split and verdict; the review sample and its error rate (below); the generation numbers and the quality metrics (`bench quality`, below) of the whole track; `corpus`, every PDF read with its doc_id and its pages by status; and `config`, a hash of `question_types.toml`, `vocab.toml`, `topics.json` and, for the templates track, every final template.
 - **Downloads** beside it, each named `<set>_<file>`. In the UI's Pipeline tab, each one downloads separately or all together as a zip. Cells can't run as formulas.
 
   | File | What it holds |
@@ -155,7 +157,7 @@ uv run bench golden --track general --sample 300            # a stratified sampl
   | `questions.csv` | the questions alone: uid, question, answer, type, split, answerable (for an evaluation repo; `bench score` matches results by uid) |
   | `questions-with-sources.csv` | each question with its facts (uids and claims), PDF, pages, section, quote, template, intent and subject, split, and verdicts |
   | `facts.csv` | every fact: claim, quote, PDF, pages, section, template, intent and subject (or topic), verdicts |
-  | `stats.md`, `stats.json` | the header as a page and as JSON: the counts, the review's error rate, the generation numbers, the corpus and the config |
+  | `stats.md`, `stats.json` | the header as a page and as JSON: the counts, the review's error rate, the generation numbers and quality metrics, the corpus and the config |
 - **A sample** (`--sample N`) draws N questions stratified by PDF, type and split, each in proportion (the per-PDF budget, `MAX_PDF_CHARS`, already keeps one PDF from crowding out the rest). Its facts are the ones its questions use. A larger sample holds a smaller one, and the same seed always draws the same sample.
 - **Never overwritten.** Exporting an unchanged set reuses its files and only writes downloads it lacks (so a set from before downloads gets them); any change (a new question, a verdict) makes new files.
 - **Refused** while the track fails a check.
@@ -163,6 +165,8 @@ uv run bench golden --track general --sample 300            # a stratified sampl
 **Your review.** The UI's **Review** tab, or `bench review`, records a verdict on any fact or question by its `uid` (in the golden files and the workbook) in `data/reviews.json`, with your note and the item's text. Verdicts never change what is generated (the regex audit decides that); golden sets carry them, and `--approved-only` keeps approved items. It takes its own lock, so you can review while a stage runs.
 
 **The review sample and error rate.** Each track has a fixed review sample: the first 150 of all its questions in sample order (seed 0; for the templates track, every template, whatever a set or the Review tab picks), stratified the same way, so a `--sample` of 150 or more at the default seed holds it. It changes only when the questions do. Review them in the Review tab with **Sample only** switched on. The share of reviewed ones you mark wrong or needs-fix is the track's error rate, shown there and in each golden set's header and stats with its 95% interval.
+
+**How well the agents did.** `bench quality` measures each track from its saved rows, by code alone (no LLM): for facts, the share the audit kept and the rejections by rule, the AI reviewer's flags and rewrites, how much of the fact budget was filled and how many sections got facts; for the question plan, the calls with no usable answer, the items code added for sections it left out and the items code refused; for questions, the share kept and passing at the first try, first-try failures by rule, repairs that passed, the ones the AI reviewer's rewrite broke, duplicates and near-duplicates (of a question on the same facts, or on other facts: two such questions can't both have one clear answer), and the sections and facts used; for templates, how sections were categorised, the reader entries code dropped and why, the plan's calls and picks, and the stated intents a question covers; and the error rate people found in the review sample. Shares come with their 95% interval. A track that fails a check is left out, so no number comes from rows made with other inputs. Each measurement is kept in `data/quality/`, and each golden set's header and stats carry its track's. `--compare A B` (a unique part of each name, or a file's path) shows each metric before and after and the change, with the 95% interval of the change for shares, marked better or worse when the interval leaves out zero. About one share in 20 crosses by chance when nothing changed (the comparison says how many that is), and items of one section aren't independent, so check that a change fits what was changed. Prompt, type and template changes are judged on these numbers and on your verdicts, never on retrieval scores.
 
 Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
 
@@ -179,6 +183,7 @@ Every agent call is shown live in the terminal: what it worked on, what it retur
 | `facts.jsonl` | per section: verified facts, and rejected ones with their reasons |
 | `questions.jsonl` | per group of PDFs: the plan, verified questions with their evidence, and rejected ones |
 | `templates.jsonl` | per PDF: the template plan, facts and questions, and rejected ones |
+| `quality/` | each `bench quality`: the metrics of every track that passed its checks, with the code, models and config hashes |
 | `runs/<run>/` | each `bench score`: its report, the scored questions with the passages returned, `manifest.json` (golden set, results file, scoring rule) and `stats.json` |
 | `topics.json`, `coverage.md` | your template switches and overrides and your groups of PDFs; the template coverage report |
 | `compare.md` | the latest `bench compare` |
@@ -347,8 +352,8 @@ Every change goes on its own branch and reaches the integration branch `golden-q
 
 Every change keeps the project's rules:
 - Only the regex audit decides what is kept; reviewer agents only flag.
-- No question is kept or dropped because of how a search did on it. Prompt, type and template changes are judged on generation numbers (audit pass rates, coverage, repairs), never on retrieval scores.
-- A change to prompts, question types, templates or `vocab.toml` redoes the rows that depend on it. Say which in the pull request, with the generation numbers before and after.
+- No question is kept or dropped because of how a search did on it. Prompt, type and template changes are judged on generation numbers (`bench quality`), never on retrieval scores.
+- A change to prompts, question types, templates or `vocab.toml` redoes the rows that depend on it. Say which in the pull request, with `bench quality --compare` before and after.
 - Keys stay in `.env`.
 
 ## 16. Troubleshooting
