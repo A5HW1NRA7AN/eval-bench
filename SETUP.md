@@ -142,16 +142,27 @@ uv run bench golden --track templates                       # the templates trac
 uv run bench golden --track templates --templates animal_care,govt_scheme   # only these templates
 uv run bench review <uid> [<uid> ...] --verdict approved    # or wrong, needs-fix, clear; --note "why"
 uv run bench golden --track general --approved-only         # only the facts and questions you approved
+uv run bench golden --track general --sample 300            # a stratified sample of 300 questions and their facts (--seed for another)
 ```
 
-**A golden set** is what you hand over: one track's facts and questions, never both tracks in one file. It is written to `data/golden/` as JSON and CSV, named after what it holds, for example `golden-qa_templates-animal_care_4pdfs_2026-12-07_56d517a0d433.json`:
-- **Name:** the track (and its templates), how many PDFs, the date, and an id computed from the content and the verdicts.
-- **JSON:** a `golden` header (track, templates, PDFs, models, code version, counts by type, intent, split and verdict, and the generation numbers; `corpus`, every PDF read with its doc_id and its pages by status; `config`, a hash of `question_types.toml`, `vocab.toml`, `topics.json` and, for the templates track, every final template), then `facts` (claim, verbatim quote, PDF, pages, position) and `questions` (answer, evidence, the facts they come from, split, verdict).
-- **CSV:** the same facts and questions in one sheet, with a `kind` column; cells can't run as formulas.
-- **Never overwritten.** Exporting an unchanged set reuses its files; any change (a new question, a verdict) makes new files.
+**A golden set** is what you hand over: one track's questions and facts, never both tracks in one file. It is written to `data/golden/` as JSON, named after what it holds, for example `golden-qa_templates-animal_care_4pdfs_2026-12-07_56d517a0d433.json`:
+- **Name:** the track (and its templates), the sample size if drawn, how many PDFs, the date, and an id computed from the content, the verdicts and the sample.
+- **JSON:** a `golden` header, then `questions` (answer, evidence, the facts they come from, split, verdict) and `facts` (claim, verbatim quote, PDF, pages, position). The header holds the track, templates, PDFs, models and code version; counts by PDF, type, template, intent, split and verdict; the review sample and its error rate (below); the generation numbers; `corpus`, every PDF read with its doc_id and its pages by status; and `config`, a hash of `question_types.toml`, `vocab.toml`, `topics.json` and, for the templates track, every final template.
+- **Downloads** beside it, each named `<set>_<file>`. In the UI's Pipeline tab, each one downloads separately or all together as a zip. Cells can't run as formulas.
+
+  | File | What it holds |
+  |---|---|
+  | `questions.csv` | the questions alone: uid, question, answer, type, split, answerable (for an evaluation repo; `bench score` matches results by uid) |
+  | `questions-with-sources.csv` | each question with its facts (uids and claims), PDF, pages, section, quote, template, intent and subject, split, and verdicts |
+  | `facts.csv` | every fact: claim, quote, PDF, pages, section, template, intent and subject (or topic), verdicts |
+  | `stats.md`, `stats.json` | the header as a page and as JSON: the counts, the review's error rate, the generation numbers, the corpus and the config |
+- **A sample** (`--sample N`) draws N questions stratified by PDF, type and split, each in proportion (the per-PDF budget, `MAX_PDF_CHARS`, already keeps one PDF from crowding out the rest). Its facts are the ones its questions use. A larger sample holds a smaller one, and the same seed always draws the same sample.
+- **Never overwritten.** Exporting an unchanged set reuses its files and only writes downloads it lacks (so a set from before downloads gets them); any change (a new question, a verdict) makes new files.
 - **Refused** while the track fails a check.
 
 **Your review.** The UI's **Review** tab, or `bench review`, records a verdict on any fact or question by its `uid` (in the golden files and the workbook) in `data/reviews.json`, with your note and the item's text. Verdicts never change what is generated (the regex audit decides that); golden sets carry them, and `--approved-only` keeps approved items. It takes its own lock, so you can review while a stage runs.
+
+**The review sample and error rate.** Each track has a fixed review sample: the first 150 of all its questions in sample order (seed 0; for the templates track, every template, whatever a set or the Review tab picks), stratified the same way, so a `--sample` of 150 or more at the default seed holds it. It changes only when the questions do. Review them in the Review tab with **Sample only** switched on. The share of reviewed ones you mark wrong or needs-fix is the track's error rate, shown there and in each golden set's header and stats with its 95% interval.
 
 Every agent call is shown live in the terminal: what it worked on, what it returned, its time and tokens, and each audit verdict with its reason.
 
@@ -159,7 +170,7 @@ Every agent call is shown live in the terminal: what it worked on, what it retur
 
 | File | What it holds |
 |---|---|
-| `golden/` | every golden set written, as JSON and CSV (see above) |
+| `golden/` | every golden set written, as JSON with its CSV and stats downloads (see above) |
 | `reviews.json` | your verdicts on facts and questions, by uid |
 | `bench.xlsx` | every stage's output and checks as readable sheets, and the agent calls summed per run and role |
 | `pages.jsonl`, `ingest.jsonl` | each page's clean text, status and marked headings; per PDF, its page statuses, how it was cut, and how many sections were used and left out |
@@ -185,9 +196,9 @@ Streamlit is an optional extra, and `--extra ui` installs it. A later `uv sync -
 | Tab | What it shows or does |
 |---|---|
 | Overview | counts, every check, and every scoring in one table (hit@1, hit@5, hit@10, MRR) |
-| Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes and downloads golden sets |
+| Pipeline | runs any stage or track, the workbook and coverage, with live logs; writes golden sets (whole or a sample) and downloads each file or all as a zip |
 | PDFs | each PDF's pages, unreadable pages, how it was cut, and its sections used and left out; clean and raw page text; uploading new PDFs |
-| Review | per track, PDF and section: the text with each fact in its own colour, answers underlined and rejections dotted red; a card per fact and question with why the agents chose it, and buttons to approve it, mark it wrong or needing a fix, with a note. Never shows search results |
+| Review | per track, PDF and section: the text with each fact in its own colour, answers underlined and rejections dotted red; a card per fact and question with why the agents chose it, and buttons to approve it, mark it wrong or needing a fix, with a note. **Sample only** narrows it to the review sample and shows its error rate. Never shows search results |
 | Templates | final templates and drafts with their generation numbers; edit, draft from PDFs, revise and finalise; switches and a section's templates |
 | Results | a scoring as tiles and charts: where the answer was found per type or intent, hit@k from 1 to 10, hit@5 per type with its 95% interval, a chatbot's answer outcomes and declines; then each question with the passages returned, the quote and answer marked |
 | Configure | groups of PDFs, and the question types and word lists |

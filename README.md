@@ -25,7 +25,7 @@ LLM agents read the PDFs, extract facts and write questions about them. A **rege
 | | |
 |---|---|
 | **Input** | PDFs in English with a text layer: books, booklets, handbooks, statistical reports, scheme documents |
-| **Output** | Golden sets, one per track (facts and questions with their evidence and your verdicts, as JSON and CSV in `data/golden/`), a workbook of everything (`bench.xlsx`), and a scored report for each system you test |
+| **Output** | Golden sets, one per track (questions and facts with their evidence and your verdicts, as JSON in `data/golden/`, with CSV and stats downloads), a workbook of everything (`bench.xlsx`), and a scored report for each system you test |
 | **Models** | Gemma 4 31B (self-hosted, the primary model) or Gemma 4 12B on Ollama (the local fallback) |
 | **Systems under test** | Any search system or chatbot, from a results file of the passages (and answers) it returned: `bench score` |
 | **Interface** | The `bench` command line and a Streamlit web UI (`bench ui`) |
@@ -59,7 +59,7 @@ PDFs ──► segment ──┬──► facts ──► questions ──► go
 | 2 | `facts` | Reads each section in parts of about 12,000 characters. One agent picks searchable topics, one points at the sentences that state each, one reviews. Code cuts the quote from those sentences | planner, extractor, reviewer | `facts.jsonl` |
 | 3 | `questions` | Code lists which facts suit each question type. An orchestrator plans which question each fact (or pair of facts) gets, writers write them, and a draft the audit rejects goes back to its writer once | orchestrator, a writer per type, reviewer | `questions.jsonl` |
 | 3b | `templates run` | The same, aimed at what people ask about a kind of document: symptoms, vaccination, scheme benefits, growth figures | orchestrator, readers, extractors, writers | `templates.jsonl` |
-| 4 | `golden` | Writes one track's facts and questions, with their evidence and your verdicts, as a golden set | none | `golden/*.json`, `.csv` |
+| 4 | `golden` | Writes one track's questions and facts, with their evidence and your verdicts, as a golden set (or a stratified sample of it) | none | `golden/*.json`, CSV and stats |
 | 5 | `score` | Scores a system's results file against a golden set: did a returned passage hold the answer, and at what rank; was its answer right | none | `runs/<run>/` |
 
 **Two tracks, never mixed.** The *general* track (facts, then questions) covers every section evenly; the *templates* track (templates run) asks what people ask about a kind of document. `bench run --track general`, `--track templates` or `both` (the default) runs a track's stages in order, checking each stage's output before the next one starts, then writes one golden set per track and the workbook. `bench golden` writes a golden set on its own, for the general track or for the templates you pick. Every agent call is shown live, saved to `data/trace.jsonl` and cached, so a re-run only asks the model what it hasn't asked before.
@@ -87,7 +87,7 @@ Each top-level entry becomes a section (one longer than 30,000 characters is cut
 
 **3b. templates run.** Per PDF: the orchestrator decides which templates each section answers; a reader per part lists every (intent, subject, passage) it states; the orchestrator keeps those worth a fact and names each subject once across the document; extractors point at sentences, and writers write the questions.
 
-**4–5. golden and score.** A golden set holds one track, with every fact's verbatim quote and position. A system is scored from the text it returned, so its own chunking doesn't matter: a returned passage holds the answer when it holds the evidence quote (or a run of 10 of its words) and a span of the answer. We try golden sets on our own test bed and chatbot (a local Qdrant with `bge-m3`), which are kept out of this repository.
+**4–5. golden and score.** A golden set holds one track, with every fact's verbatim quote and position, and comes with downloads: the questions alone, the questions with their sources, the facts and the stats. A stratified sample can be drawn for scoring, and a fixed review sample of 150 questions per track measures its error rate from your verdicts. A system is scored from the text it returned, so its own chunking doesn't matter: a returned passage holds the answer when it holds the evidence quote (or a run of 10 of its words) and a span of the answer. We try golden sets on our own test bed and chatbot (a local Qdrant with `bge-m3`), which are kept out of this repository.
 
 </details>
 
